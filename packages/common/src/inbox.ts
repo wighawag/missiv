@@ -115,7 +115,10 @@ export type InboxSync = z.infer<typeof InboxSyncSchema>;
 export type InboxClientFrame = InboxSync;
 
 /** What a client frame is to the server: a `sync`, a frame of a type it does not know (ignored), or invalid (closes the socket). */
-export type ReadInboxClientFrame = {kind: 'sync'; sync: InboxSync} | {kind: 'unknown'; type: string} | {kind: 'invalid'};
+export type ReadInboxClientFrame =
+	| {kind: 'sync'; sync: InboxSync}
+	| {kind: 'unknown'; type: string}
+	| {kind: 'invalid'};
 
 /**
  * Read a client frame (other than the heartbeat's `ping`, which is answered

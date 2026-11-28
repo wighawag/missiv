@@ -287,9 +287,7 @@ export function inboxSocketEvents(stores: SyncStores, claims: SessionClaims, liv
 					if (!open || !connection) {
 						return;
 					}
-					const frame = readInboxClientFrame(
-						typeof data === 'string' ? data : (data as ArrayBuffer | ArrayBufferView),
-					);
+					const frame = readInboxClientFrame(typeof data === 'string' ? data : (data as ArrayBuffer | ArrayBufferView));
 					if (frame.kind === 'unknown') {
 						// a frame of a newer client: ignored, the socket stays open
 						return;

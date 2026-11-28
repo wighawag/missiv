@@ -419,9 +419,7 @@ describe('read receipts', () => {
 		await send(a, b, 'ns', 'two');
 		const forA = await openInbox(a);
 		await stores.inbox.markRead(b, scope(a, b), 1);
-		await forA.until(() =>
-			forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 1),
-		);
+		await forA.until(() => forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 1));
 
 		// a's Inbox unreachable: the receipt waits, the markRead still answers
 		const inboxB = inboxObject(cfEnv, DOMAIN, b);
@@ -449,9 +447,7 @@ describe('read receipts', () => {
 		failing = false;
 		await runDurableObjectAlarm(inboxB);
 		expect((await stores.inbox.getConversation(a, scope(a, b)))?.otherReadSeq).toBe(2);
-		await forA.until(() =>
-			forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 2),
-		);
+		await forA.until(() => forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 2));
 		forA.ws.close(1000, 'done');
 	});
 

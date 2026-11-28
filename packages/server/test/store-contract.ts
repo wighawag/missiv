@@ -579,7 +579,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				expect((await rowOf(stores, b, a, b)).otherReadSeq).toBe(2);
 			});
 
-			it('flows only while both members share read receipts; who shares none sees nobody\'s', async () => {
+			it("flows only while both members share read receipts; who shares none sees nobody's", async () => {
 				const {send, stores} = await setup();
 				const [a, b] = [address(), address()];
 				expect(await stores.inbox.getSettings(b, DOMAIN)).toEqual({readReceipts: true});

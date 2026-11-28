@@ -356,7 +356,7 @@ describe('conversation', () => {
 		stopB();
 	});
 
-	it("shows the read receipt on a thread opened over polling, from the row its shared channel already saw", async () => {
+	it('shows the read receipt on a thread opened over polling, from the row its shared channel already saw', async () => {
 		const s = await served();
 		const AB = conversationIDOf([A.address, B.address]);
 		await h.send({from: A, to: B, content: 'one'});

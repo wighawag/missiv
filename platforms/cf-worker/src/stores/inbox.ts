@@ -867,7 +867,9 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		);
 		// a receipt that came before the row was made (its version is the upsert's)
 		const early = this.sql
-			.exec<{seq: number}>(
+			.exec<{
+				seq: number;
+			}>(
 				`SELECT seq FROM early_receipts WHERE namespace = ? AND conversationID = ?`,
 				update.namespace,
 				update.conversationID,
@@ -919,9 +921,7 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 			lastSeq: Number(row.lastSeq),
 			lastReadSeq: Number(row.lastReadSeq),
 			// who does not share read receipts sees nobody's
-			otherReadSeq: this.settings().readReceipts
-				? Math.min(Number(row.otherReadSeq ?? 0), Number(row.lastSeq))
-				: 0,
+			otherReadSeq: this.settings().readReceipts ? Math.min(Number(row.otherReadSeq ?? 0), Number(row.lastSeq)) : 0,
 			lastMessageAt: Number(row.lastMessageAt),
 			version: Number(row.version),
 		};

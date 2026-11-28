@@ -193,7 +193,13 @@ describe('live inbox channel', () => {
 				[2, 'two'],
 				[3, 'three'],
 			]);
-			expect(forB.frames.map((frame) => frame.type)).toEqual(['welcome', 'message', 'message', 'conversation', 'ready']);
+			expect(forB.frames.map((frame) => frame.type)).toEqual([
+				'welcome',
+				'message',
+				'message',
+				'conversation',
+				'ready',
+			]);
 			forB.ws.close();
 		});
 
