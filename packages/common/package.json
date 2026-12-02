@@ -32,14 +32,14 @@
     "as-soon": "^0.0.11",
     "ldenv": "^0.3.12",
     "prettier": "^3.5.3",
-    "typescript": "^5.8.2",
+    "typescript": "^6",
     "vitest": "^3.0.9"
   },
   "scripts": {
     "build": "tsc --project tsconfig.json",
     "dev": "as-soon -w src pnpm build",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write .",
+    "format": "prettier --write .",
     "test": "vitest"
   },
   "dependencies": {

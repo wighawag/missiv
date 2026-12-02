@@ -5,6 +5,9 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24"
+  },
   "devDependencies": {
     "@changesets/cli": "^2.28.1",
     "ldenv": "^0.3.12",
@@ -18,7 +21,7 @@
     "prepare": "set-defaults .vscode",
     "preinstall": "npx only-allow pnpm",
     "---------------------- INSTALL ----------------------": "",
-    "sync-deps": "syncpack fix-mismatches && pnpm -r format:fix",
+    "sync-deps": "syncpack fix-mismatches && pnpm -r format",
     "---------------------- FORMAT ----------------------": "",
     "format": "prettier --write . && pnpm -r format",
     "format:check": "prettier --check . && pnpm -r format:check",
