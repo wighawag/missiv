@@ -38,7 +38,7 @@
     "prettier": "^3.5.3",
     "set-defaults": "^0.0.5",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^6"
   },
   "scripts": {
     "prepare": "set-defaults .env.default",
@@ -46,7 +46,7 @@
     "build:watch": "as-soon -w src tsc",
     "dev": "SESSION_SECRET=${SESSION_SECRET:-missiv-dev-only-session-secret} bun run --hot src/cli.ts",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write .",
+    "format": "prettier --write .",
     "test": "node scripts/test.mjs"
   }
 }

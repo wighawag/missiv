@@ -22,6 +22,6 @@
   "scripts": {
     "test": "vitest",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write ."
+    "format": "prettier --write ."
   }
 }

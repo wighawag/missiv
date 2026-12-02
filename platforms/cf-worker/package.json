@@ -25,7 +25,7 @@
     "dev": "wrangler dev --port 34003 --var SESSION_SECRET:missiv-dev-only-session-secret",
     "deploy": "wrangler deploy",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write .",
+    "format": "prettier --write .",
     "migrate:remote": "wrangler d1 migrations apply missiv-db --remote",
     "test": "vitest"
   }

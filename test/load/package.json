@@ -13,7 +13,7 @@
     "missiv": "workspace:*",
     "prettier": "^3.5.3",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2",
+    "typescript": "^6",
     "vitest": "^3.0.9",
     "ws": "^8.18.0"
   },
@@ -22,6 +22,6 @@
     "build": "tsc --noEmit",
     "test": "vitest",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write ."
+    "format": "prettier --write ."
   }
 }

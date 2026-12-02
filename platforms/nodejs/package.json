@@ -45,7 +45,7 @@
     "prettier": "^3.5.3",
     "set-defaults": "^0.0.5",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2",
+    "typescript": "^6",
     "viem": "^2.23.13",
     "vitest": "^3.0.9"
   },
@@ -55,7 +55,7 @@
     "build": "tsc",
     "build:watch": "as-soon -w src tsc",
     "format:check": "prettier --check .",
-    "format:write": "prettier --write .",
+    "format": "prettier --write .",
     "test": "vitest"
   }
 }

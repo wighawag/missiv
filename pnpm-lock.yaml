@@ -25,7 +25,7 @@ importers:
         version: 0.0.5
       syncpack:
         specifier: ^13.0.3
-        version: 13.0.3(typescript@5.8.2)
+        version: 13.0.3(typescript@6.0.3)
       zellij-launcher:
         specifier: ^0.0.1
         version: 0.0.1
@@ -62,7 +62,7 @@ importers:
         version: 2.20.1(@sveltejs/vite-plugin-svelte@5.0.3(supports-color@8.1.1)(svelte@5.23.2)(vite@6.2.2(@types/node@22.13.10)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)))(svelte@5.23.2)(vite@6.2.2(@types/node@22.13.10)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0))
       '@sveltejs/package':
         specifier: ^2.3.10
-        version: 2.3.10(svelte@5.23.2)(typescript@5.8.2)
+        version: 2.3.10(svelte@5.23.2)(typescript@6.0.3)
       '@sveltejs/vite-plugin-svelte':
         specifier: ^5.0.3
         version: 5.0.3(supports-color@8.1.1)(svelte@5.23.2)(vite@6.2.2(@types/node@22.13.10)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0))
@@ -89,10 +89,10 @@ importers:
         version: 5.23.2
       svelte-check:
         specifier: ^4.1.5
-        version: 4.1.5(picomatch@4.0.2)(svelte@5.23.2)(typescript@5.8.2)
+        version: 4.1.5(picomatch@4.0.2)(svelte@5.23.2)(typescript@6.0.3)
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
       vite:
         specifier: ^6.2.2
         version: 6.2.2(@types/node@22.13.10)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -131,8 +131,8 @@ importers:
         specifier: ^3.5.3
         version: 3.5.3
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
       vitest:
         specifier: ^3.0.9
         version: 3.0.9(@types/node@22.13.10)(supports-color@8.1.1)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -168,7 +168,7 @@ importers:
         version: 0.0.6
       viem:
         specifier: ^2.23.13
-        version: 2.23.13(typescript@5.8.2)(zod@3.24.2)
+        version: 2.23.13(typescript@6.0.3)(zod@3.24.2)
       zod:
         specifier: ^3.24.2
         version: 3.24.2
@@ -189,8 +189,8 @@ importers:
         specifier: ^0.0.6
         version: 0.0.6(@libsql/core@0.14.0)
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
       vitest:
         specifier: ^3.0.9
         version: 3.0.9(@types/node@22.13.10)(supports-color@8.1.1)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -238,8 +238,8 @@ importers:
         specifier: ^4.19.3
         version: 4.19.3
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
 
   platforms/cf-worker:
     dependencies:
@@ -339,11 +339,11 @@ importers:
         specifier: ^4.19.3
         version: 4.19.3
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
       viem:
         specifier: ^2.23.13
-        version: 2.23.13(typescript@5.8.2)(zod@3.24.2)
+        version: 2.23.13(typescript@6.0.3)(zod@3.24.2)
       vitest:
         specifier: ^3.0.9
         version: 3.0.9(@types/node@22.13.10)(supports-color@8.1.1)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -388,7 +388,7 @@ importers:
         version: 5.23.2
       viem:
         specifier: ^2.23.13
-        version: 2.23.13(typescript@5.8.2)(zod@3.24.2)
+        version: 2.23.13(typescript@6.0.3)(zod@3.24.2)
       vitest:
         specifier: ^3.0.9
         version: 3.0.9(@types/node@22.13.10)(supports-color@8.1.1)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -423,8 +423,8 @@ importers:
         specifier: ^4.19.3
         version: 4.19.3
       typescript:
-        specifier: ^5.8.2
-        version: 5.8.2
+        specifier: ^6
+        version: 6.0.3
       vitest:
         specifier: ^3.0.9
         version: 3.0.9(@types/node@22.13.10)(supports-color@8.1.1)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
@@ -2735,8 +2735,8 @@ packages:
     engines: {node: '>=18.0.0'}
     hasBin: true
 
-  typescript@5.8.2:
-    resolution: {integrity: sha512-aJn6wq13/afZp/jT9QZmwEjDqqvSGp1VT5GVg+f/t6/oVyrgXM6BY1h9BRh/O5p3PlUPAe+WuiEZOmb/49RqoQ==}
+  typescript@6.0.3:
+    resolution: {integrity: sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==}
     engines: {node: '>=14.17'}
     hasBin: true
 
@@ -3862,14 +3862,14 @@ snapshots:
       svelte: 5.23.2
       vite: 6.2.2(@types/node@22.13.10)(terser@5.39.0)(tsx@4.19.3)(yaml@2.7.0)
 
-  '@sveltejs/package@2.3.10(svelte@5.23.2)(typescript@5.8.2)':
+  '@sveltejs/package@2.3.10(svelte@5.23.2)(typescript@6.0.3)':
     dependencies:
       chokidar: 4.0.3
       kleur: 4.1.5
       sade: 1.8.1
       semver: 7.6.3
       svelte: 5.23.2
-      svelte2tsx: 0.7.34(svelte@5.23.2)(typescript@5.8.2)
+      svelte2tsx: 0.7.34(svelte@5.23.2)(typescript@6.0.3)
     transitivePeerDependencies:
       - typescript
 
@@ -4050,9 +4050,9 @@ snapshots:
 
   '@zag-js/utils@1.4.2': {}
 
-  abitype@1.0.8(typescript@5.8.2)(zod@3.24.2):
+  abitype@1.0.8(typescript@6.0.3)(zod@3.24.2):
     optionalDependencies:
-      typescript: 5.8.2
+      typescript: 6.0.3
       zod: 3.24.2
 
   acorn-walk@8.3.2: {}
@@ -4187,14 +4187,14 @@ snapshots:
 
   cookie@0.6.0: {}
 
-  cosmiconfig@9.0.0(typescript@5.8.2):
+  cosmiconfig@9.0.0(typescript@6.0.3):
     dependencies:
       env-paths: 2.2.1
       import-fresh: 3.3.0
       js-yaml: 4.1.0
       parse-json: 5.2.0
     optionalDependencies:
-      typescript: 5.8.2
+      typescript: 6.0.3
 
   cross-spawn@7.0.6:
     dependencies:
@@ -4712,17 +4712,17 @@ snapshots:
 
   outdent@0.5.0: {}
 
-  ox@0.6.9(typescript@5.8.2)(zod@3.24.2):
+  ox@0.6.9(typescript@6.0.3)(zod@3.24.2):
     dependencies:
       '@adraffy/ens-normalize': 1.11.0
       '@noble/curves': 1.9.7
       '@noble/hashes': 1.7.1
       '@scure/bip32': 1.6.2
       '@scure/bip39': 1.5.4
-      abitype: 1.0.8(typescript@5.8.2)(zod@3.24.2)
+      abitype: 1.0.8(typescript@6.0.3)(zod@3.24.2)
       eventemitter3: 5.0.1
     optionalDependencies:
-      typescript: 5.8.2
+      typescript: 6.0.3
     transitivePeerDependencies:
       - zod
 
@@ -5050,7 +5050,7 @@ snapshots:
       has-flag: 4.0.0
     optional: true
 
-  svelte-check@4.1.5(picomatch@4.0.2)(svelte@5.23.2)(typescript@5.8.2):
+  svelte-check@4.1.5(picomatch@4.0.2)(svelte@5.23.2)(typescript@6.0.3):
     dependencies:
       '@jridgewell/trace-mapping': 0.3.25
       chokidar: 4.0.3
@@ -5058,16 +5058,16 @@ snapshots:
       picocolors: 1.1.1
       sade: 1.8.1
       svelte: 5.23.2
-      typescript: 5.8.2
+      typescript: 6.0.3
     transitivePeerDependencies:
       - picomatch
 
-  svelte2tsx@0.7.34(svelte@5.23.2)(typescript@5.8.2):
+  svelte2tsx@0.7.34(svelte@5.23.2)(typescript@6.0.3):
     dependencies:
       dedent-js: 1.0.1
       pascal-case: 3.1.2
       svelte: 5.23.2
-      typescript: 5.8.2
+      typescript: 6.0.3
 
   svelte@5.23.2:
     dependencies:
@@ -5088,13 +5088,13 @@ snapshots:
 
   sveltore@1.0.0: {}
 
-  syncpack@13.0.3(typescript@5.8.2):
+  syncpack@13.0.3(typescript@6.0.3):
     dependencies:
       '@effect/schema': 0.75.5(effect@3.13.12)
       chalk: 5.4.1
       chalk-template: 1.1.0
       commander: 13.1.0
-      cosmiconfig: 9.0.0(typescript@5.8.2)
+      cosmiconfig: 9.0.0(typescript@6.0.3)
       effect: 3.13.12
       enquirer: 2.4.1
       fast-check: 3.23.2
@@ -5156,7 +5156,7 @@ snapshots:
     optionalDependencies:
       fsevents: 2.3.3
 
-  typescript@5.8.2: {}
+  typescript@6.0.3: {}
 
   ufo@1.5.4: {}
 
@@ -5180,18 +5180,18 @@ snapshots:
 
   validate-npm-package-name@6.0.0: {}
 
-  viem@2.23.13(typescript@5.8.2)(zod@3.24.2):
+  viem@2.23.13(typescript@6.0.3)(zod@3.24.2):
     dependencies:
       '@noble/curves': 1.8.1
       '@noble/hashes': 1.7.1
       '@scure/bip32': 1.6.2
       '@scure/bip39': 1.5.4
-      abitype: 1.0.8(typescript@5.8.2)(zod@3.24.2)
+      abitype: 1.0.8(typescript@6.0.3)(zod@3.24.2)
       isows: 1.0.6(ws@8.18.1)
-      ox: 0.6.9(typescript@5.8.2)(zod@3.24.2)
+      ox: 0.6.9(typescript@6.0.3)(zod@3.24.2)
       ws: 8.18.1
     optionalDependencies:
-      typescript: 5.8.2
+      typescript: 6.0.3
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
