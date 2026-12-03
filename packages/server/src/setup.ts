@@ -144,7 +144,8 @@ export async function recheckDomainUser(
 	domainUser: DomainUser,
 	keys: Pick<KeyDirectory, 'recordVerification'>,
 ): Promise<void> {
-	if (!identity.chainOf(domainUser.domain)) {
+	// with no chain nothing changes, unless ecdsa-rejected: then a wallet's old proof no longer counts either
+	if (!identity.chainOf(domainUser.domain) && identity.policy !== 'ecdsa-rejected') {
 		return;
 	}
 	const {block} = await checkOwnership(

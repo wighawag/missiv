@@ -746,10 +746,13 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 						appOrigin: `https://${DOMAIN}`,
 						address: a,
 						keySet: {signing: {publicKey: hexKey(3001)}, encryption: {publicKey: hexKey(3002)}},
-						ownershipSignature: SIGNATURE,
+						ownershipSignature: OTHER_SIGNATURE,
 					},
 					130,
 				);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(130);
+				// a check of the replaced proof that lands after the registration records nothing
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 300);
 				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(130);
 				// and registered again with a proof ecrecover checked: none
 				await register(a, 3000);

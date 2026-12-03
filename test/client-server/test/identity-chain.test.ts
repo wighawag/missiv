@@ -202,6 +202,23 @@ describe('registration with an identity chain', () => {
 	});
 });
 
+describe('the ecdsa-rejected policy', () => {
+	it('refuses a wallet in a domain without a chain, its earlier registration included', async () => {
+		const h = createHarness();
+		const A = await createUser();
+		await h.register(A);
+		await openSession(h, A);
+		// the protocol deactivated ECDSA: the operator flips the policy (another domain has a chain)
+		Object.assign(h.env, {
+			IDENTITY_POLICY: 'ecdsa-rejected',
+			IDENTITY_CHAINS: `other.example=${chain.state.chainId}@${chain.url}`,
+		});
+		await expect(openSession(h, A)).rejects.toMatchObject({status: 403, code: 'forbidden'});
+		const B = await createUser();
+		await expect(h.register(B)).rejects.toMatchObject({status: 403, code: 'forbidden'});
+	});
+});
+
 describe('a session of a contract account', () => {
 	it('is opened while its code accepts the key set, refused once it does not', async () => {
 		const h = createHarness(chainEnv());
