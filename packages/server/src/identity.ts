@@ -12,6 +12,7 @@
 // service); this module only wires the env to them.
 import {
 	createVerificationCache,
+	DEFAULT_RPC_TIMEOUT_MS,
 	jsonRpcChainReader,
 	parseIdentityChains,
 	verifyAccount,
@@ -49,8 +50,8 @@ export type OwnershipProof = {
 	ownershipSignature: String0x;
 };
 
-/** how long one identity-chain RPC call may take before it fails (then `unavailable`) */
-export const RPC_TIMEOUT_MS = 10_000;
+/** how long one identity-chain JSON-RPC exchange may take before it fails (then `unavailable`): delegated-identity's default */
+export const RPC_TIMEOUT_MS = DEFAULT_RPC_TIMEOUT_MS;
 
 const ENV_KEYS = [
 	'IDENTITY_CHAINS',
@@ -188,8 +189,9 @@ function createIdentity(env: Env): Identity {
 			jsonRpcChainReader({
 				url: config.url,
 				chainId: config.chainId,
-				// a hung RPC is `unavailable` (503) after this long, not a request held for minutes
-				fetch: (url, init) => fetch(url, {...init, signal: AbortSignal.timeout(RPC_TIMEOUT_MS)}),
+				// a hung RPC is `unavailable` (503) after this long per exchange (up to three in a
+				// row for one check), not a request held for minutes
+				timeoutMs: RPC_TIMEOUT_MS,
 				onError: (error) => console.error(`identity chain of ${origin}: ${error.message}`),
 			}),
 		);
