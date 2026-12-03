@@ -10,8 +10,7 @@ needsAnswers: true
 
 ## Open questions
 
-1. **How the reader shows old messages from a contract account whose proof no longer verifies** ("valid now, not valid when signed"). Proposed (lean): a distinct verdict, content shown, marked as sent by a key the account no longer authorizes. Strict alternative: the same distinct marker, content hidden. Asked of the human (inbox item `h_H4i3t-Fq`, 2026-12-03). See "The reader" below.
-2. **delegated-identity's final API** (being built by session `pq/delegated-identity`): the exact `verifyAccount` result type, whether a refusal says the account had code (asked; missiv can wrap `getCode` otherwise), the shape of `jsonRpcChainReader`, `createVerificationCache` and the `IDENTITY_CHAINS` parser it ships, and the release version. Not a human question: answered by that release.
+1. **delegated-identity's final API** (being built by session `pq/delegated-identity`): the exact `verifyAccount` result type, whether a refusal says the account had code (asked; missiv can wrap `getCode` otherwise), the shape of `jsonRpcChainReader`, `createVerificationCache` and the `IDENTITY_CHAINS` parser it ships, and the release version. Not a human question: answered by that release.
 
 <!-- /open-questions -->
 
@@ -28,7 +27,7 @@ Every ownership-proof check in missiv calls delegated-identity's `verifyAccount(
 1. As a Safe (or any contract-account) owner, I want to register my key set with missiv in a domain whose identity chain is configured, so that I can message from my Safe.
 2. As a missiv user, I want a contract account's key set checked against the domain's identity chain before my client encrypts to it, so that my messages reach only keys the account authorized.
 3. As a reader, I want messages from a contract account verified against its current on-chain authority, so that a key the account has removed cannot keep speaking for it.
-4. As a reader, I want old messages from a contract account that has since rotated keys shown in a way that is true about them (see open question 1), not lumped with forgeries.
+4. As a reader, I want old messages from a contract account that has since rotated keys shown as "authorized by this account at block B, revoked since", proven on chain, not lumped with forgeries.
 5. As an operator, I want to configure one identity chain per domain on the server (a chain ID per domain, the RPC as for contract-gated rooms), so that no client can choose the chain a proof is checked on.
 6. As an operator of an existing deployment, I want nothing to change when I configure nothing, so that upgrading missiv is safe.
 7. As a user, I want an RPC outage to answer "try again" (503 `unavailable`), never "forbidden", so that I am not told my account is not mine because a node is down.
@@ -71,11 +70,19 @@ delegated-identity's `jsonRpcChainReader` (plain JSON-RPC fetch, the explicit ga
 
 ### The reader ("valid now, not valid when signed")
 
-1271 answers against the account's current state, so after a contract account changes owners or keys its old proofs stop verifying and its old messages would show `unverified`. Proposed (lean, the plan's third option): when the sender's account has code, the account refuses the proof now, and the message's own signature verifies under that key set, `openMessage` returns a distinct verdict, the content shown and marked as sent by a key the account no longer authorizes (a previous key of this account), never presented as verified. The client cannot tell "authorized then" from "never authorized", so this trusts the server's registration-time check for contract accounts only; the strict alternative hides the content behind the same marker. Decision: open question 1. A later enhancement (out of scope): the server records "verified at block B" at registration and serves it with the key set.
+1271 answers against the account's current state, so after a contract account changes owners or keys its old proofs stop verifying and its old messages would show `unverified`.
+
+Decided by the human (inbox items `h_H4i3t-Fq`, `h_uyqIXOKS`, 2026-12-03): **block-B proof, fallback shows the content with a weaker marker.**
+
+- **The server records B.** Each time the server verifies a contract account's proof with a chain (at `register`, and at each re-check when a session opens or a room login), it records the block number it verified at, on the key set (`verifiedAtBlock`, latest such block; null for an EOA or a domain with no chain), and serves it with the key set (`getDomainUser`, `getKeySet`). A schema change on every store (SQL `KeySets`, D1), additive and nullable.
+- **The reader proves "authorized then".** When the sender's account has code, the account refuses the proof now, and the message's own signature verifies under that key set, `openMessage` re-runs the same ERC-1271 check at block B. Valid at B: a distinct verdict, the content shown, marked "authorized by this account at block B, revoked since" (B's timestamp shown as a date). This is proven by the chain: the server choosing B cannot fake it. It needs an archive-capable RPC for anything older than the provider's state window.
+- **Fallback** (no B, no archive access, `unavailable` at B, or refused at B): the content shown with a weaker marker, "sent by a key this account no longer authorizes", which for contract accounts trusts the server's check at registration (a narrow exception to ADR-0003, recorded in the new ADR). Never presented as verified.
+- **Limit, stated in the ADR and the UI copy:** this proves the KEY was authorized at B, not that the MESSAGE was written before the revocation: a message's time is chosen by its signer, so "sent before revocation" still trusts the server's ordering.
+- Needs delegated-identity's `ChainReader` / `verifyAccount` to take a block number, and ideally to report the block a contract verification ran at (asked of `pq/delegated-identity`); otherwise missiv reads `eth_blockNumber` before verifying (B then being a lower bound of the block checked).
 
 ### Docs
 
-- A new ADR (`0007`): the identity chain per domain, the order of checks, `unavailable`, the caches as revocation latency, the server's re-check at session opening, the reader's verdict.
+- A new ADR (`0007`): the identity chain per domain, the order of checks, `unavailable`, the caches as revocation latency, the server's re-check at session opening, `verifiedAtBlock` and the reader's verdicts (proven at B, fallback marker, and the backdating limit).
 - ADR-0004 section 1, a dated amendment (2026-12-03): the key set is derived from the origin ENTROPY (`@etherplay/connect-core`'s `deriveOriginKeys`, etherplay-connect PR #48), beside the origin signer, not from the origin signer's private key. Done with this spec.
 - `CONTEXT.md`: **identity chain**, the key-set derivation wording, `unavailable`; `docs/architecture.md` where the register and session paths are described; the server README's env list.
 
@@ -83,13 +90,12 @@ delegated-identity's `jsonRpcChainReader` (plain JSON-RPC fetch, the explicit ga
 
 - A local chain in tests (anvil or an in-process EVM, whichever delegated-identity's own tests use) with a Safe 1-of-1 deployed, or a minimal ERC-1271 contract whose answer the test can flip; plus a `ChainReader` stub that throws, for `unavailable`.
 - Server, through the existing in-process client-server tests: with no `IDENTITY_CHAINS`, every existing test passes untouched (the "nothing changes" story); with a chain: an EOA registers as before; a contract account registers with a valid 1271 proof; a refused proof is 403; an RPC failure is 503 `unavailable`; after the contract stops accepting the proof (owner removed), opening a session is refused once the cache has expired; a proof of 1 KB+ registers.
-- Client: `verifyDomainUser` and `openMessage` with a chain: contract account accepted, refused, `unavailable` thrown and not cached, and the reader verdict per open question 1.
+- Client: `verifyDomainUser` and `openMessage` with a chain: contract account accepted, refused, `unavailable` thrown and not cached, and the reader verdicts: authorized at B and revoked since (a contract whose answer the test flips after B), the fallback marker without B or with B refused, an EOA never affected.
 - Cache expiry tested with an injected clock, not sleeps.
 
 ## Out of Scope
 
 - A per-domain policy (the policy is global, `IDENTITY_POLICY`).
-- The server attesting "verified at block B" (possible enhancement of the reader).
 - Publishing the identity chain from the app (well-known file) instead of configuring it per service: the plan's open question; config is what missiv does for everything else.
 - push-notification-server, the trigger service and jolly-roger's configuration: their own sessions.
 
