@@ -44,6 +44,11 @@ describe('identityFromEnv', () => {
 			}),
 		).toThrow();
 		expect(() => identityFromEnv({...chains, IDENTITY_CALL_GAS: '1e9'})).toThrow();
+		// an RPC URL with credentials (delegated-identity 0.3.3), written out or through CHAIN_<chainId>
+		expect(() => identityFromEnv({IDENTITY_CHAINS: 'game.example=10@https://user:secret@rpc.example'})).toThrow();
+		expect(() =>
+			identityFromEnv({IDENTITY_CHAINS: 'game.example=10', CHAIN_10: 'https://user:secret@rpc.example'}),
+		).toThrow();
 		expect(() => identityFromEnv({...chains, IDENTITY_PROOF_TTL_SECONDS: '-1'})).toThrow();
 	});
 
