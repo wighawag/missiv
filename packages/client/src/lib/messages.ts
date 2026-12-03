@@ -102,7 +102,13 @@ let defaultCache: VerificationCache | undefined;
 
 function verificationOptions(identity: IdentityOptions | undefined) {
 	if (!identity?.chain) {
-		return identity?.policy ? { policy: identity.policy } : undefined;
+		if (identity?.policy === 'ecdsa-rejected') {
+			// a configuration error, said once and loudly rather than every proof read as unverified
+			throw new Error(
+				"the 'ecdsa-rejected' policy needs the identity chain: without one no account could prove itself"
+			);
+		}
+		return undefined;
 	}
 	return {
 		chain: identity.chain,
@@ -157,8 +163,7 @@ export async function checkOwnership(
 		proof.keySet?.signing?.publicKey,
 		proof.keySet?.encryption?.publicKey,
 		proof.appOrigin,
-		proof.ownershipSignature,
-		options?.policy
+		proof.ownershipSignature
 	]
 		.join(':')
 		.toLowerCase();
@@ -482,7 +487,9 @@ export async function openMessage(
 		reader.domain,
 		readerKeys.encryption.publicKey
 	]);
-	const cached = openedCache.get(cacheID);
+	// a verdict the chain gave may change (an account revokes a key), and one opened without the
+	// chain says nothing of a contract account: only what ecrecover decided is reused
+	const cached = identity?.chain ? undefined : openedCache.get(cacheID);
 	if (cached) {
 		return cached;
 	}
@@ -526,7 +533,8 @@ export async function openMessage(
 			if (
 				keyVerdict === false ||
 				keyVerdict.reason !== 'not-authorized' ||
-				keyVerdict.account !== 'contract'
+				keyVerdict.account !== 'contract' ||
+				!(await hasCode(valid.sender, identity))
 			) {
 				return unverified();
 			}
@@ -581,6 +589,26 @@ export async function openMessage(
 		openedCache.set(cacheID, opened);
 	}
 	return opened;
+}
+
+/**
+ * Whether `address` has code now on the identity chain: the revoked marker is
+ * for a contract account only. A refusal by "the account's code" can also come
+ * from an ERC-6492 wrapper naming an address without any (a wallet's, or none
+ * at all), which must read as never the sender's. Throws
+ * `IdentityChainUnavailableError` when the chain cannot say.
+ */
+async function hasCode(address: Address, identity: IdentityOptions | undefined): Promise<boolean> {
+	if (!identity?.chain) {
+		return false;
+	}
+	let code: string | undefined | null;
+	try {
+		code = await identity.chain.getCode(address);
+	} catch {
+		throw new IdentityChainUnavailableError();
+	}
+	return !(code === undefined || code === null || code === '' || code === '0x');
 }
 
 /**

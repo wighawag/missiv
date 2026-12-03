@@ -4,24 +4,24 @@ import {identityFromEnv} from './identity.js';
 describe('identityFromEnv', () => {
 	it('has no chain for any origin when IDENTITY_CHAINS is unset (wallet accounts only, as before)', () => {
 		const identity = identityFromEnv({});
-		expect(identity.chainOf('https://game.example')).toBeUndefined();
+		expect(identity.chainOf('game.example')).toBeUndefined();
 		expect(identity.policy).toBe('ecdsa-accepted');
 	});
 
-	it('gives each listed domain its chain, keyed by the app origin a proof names', () => {
+	it('gives each listed domain its chain, keyed by the domain (every origin of it)', () => {
 		const identity = identityFromEnv({
 			IDENTITY_CHAINS: 'game.example=10@https://rpc.example/key, localhost:5173=31337@http://127.0.0.1:8545',
 		});
-		expect(identity.chainOf('https://game.example')?.chainId).toBe(10);
-		expect(identity.chainOf('http://localhost:5173')?.chainId).toBe(31337);
-		expect(identity.chainOf('https://other.example')).toBeUndefined();
+		expect(identity.chainOf('game.example')?.chainId).toBe(10);
+		expect(identity.chainOf('localhost:5173')?.chainId).toBe(31337);
+		expect(identity.chainOf('other.example')).toBeUndefined();
 	});
 
 	it('takes the RPC of `<domain>=<chainId>` from CHAIN_<chainId>, and keeps a chain that always fails without it', async () => {
 		const named = identityFromEnv({IDENTITY_CHAINS: 'game.example=10', CHAIN_10: 'https://rpc.example'});
-		expect(named.chainOf('https://game.example')?.chainId).toBe(10);
+		expect(named.chainOf('game.example')?.chainId).toBe(10);
 		const unset = identityFromEnv({IDENTITY_CHAINS: 'game.example=10'});
-		const chain = unset.chainOf('https://game.example');
+		const chain = unset.chainOf('game.example');
 		expect(chain?.chainId).toBe(10);
 		await expect(chain!.getCode('0x0000000000000000000000000000000000000001')).rejects.toThrow('CHAIN_10');
 	});
@@ -36,6 +36,14 @@ describe('identityFromEnv', () => {
 		).toThrow();
 		expect(() => identityFromEnv({IDENTITY_CHAINS: 'game.example=x@https://a.example'})).toThrow();
 		expect(() => identityFromEnv({IDENTITY_POLICY: 'any'})).toThrow();
+		// a domain written as two origins is two chains for one domain
+		expect(() =>
+			identityFromEnv({
+				IDENTITY_CHAINS: 'https://game.example=10@https://a.example,http://game.example=10@https://a.example',
+			}),
+		).toThrow();
+		// ecdsa-rejected with no chain at all: no account could prove itself
+		expect(() => identityFromEnv({IDENTITY_POLICY: 'ecdsa-rejected'})).toThrow();
 		expect(() => identityFromEnv({IDENTITY_CALL_GAS: '1e9'})).toThrow();
 		expect(() => identityFromEnv({IDENTITY_PROOF_TTL_SECONDS: '-1'})).toThrow();
 	});

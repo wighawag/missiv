@@ -26,8 +26,14 @@ import type {Env} from './env.js';
 
 /** The identity configuration of a deployment: the chain of each app origin, the policy, the gas, the cache. */
 export type Identity = {
-	/** the identity chain of an app origin, none when it has none (EOA only) */
-	chainOf(appOrigin: string): ChainReader | undefined;
+	/**
+	 * the identity chain of a domain (the host of the app origins configured in
+	 * IDENTITY_CHAINS), none when it has none (EOA only). By domain, not by the
+	 * exact origin a proof names: every origin of a domain (`http://`, `https://`,
+	 * the bare host) is checked on its chain, so a proof cannot avoid the chain
+	 * by naming another origin of the domain
+	 */
+	chainOf(domain: string): ChainReader | undefined;
 	policy: VerificationPolicy;
 	gas?: bigint;
 	cache: VerificationCache;
@@ -36,6 +42,8 @@ export type Identity = {
 /** An ownership proof as missiv stores and receives it. */
 export type OwnershipProof = {
 	address: Address;
+	/** the domain the key set is registered in (`appOrigin` is one of its origins): whose identity chain decides */
+	domain: string;
 	appOrigin: string;
 	keySet: PublicKeySet;
 	ownershipSignature: String0x;
@@ -62,8 +70,10 @@ let resolved: {key: string; identity: Identity} | undefined;
  *   `<domain>=<chainId>` alone, its RPC then being `CHAIN_<chainId>` (the one
  *   contract-gated rooms read). The chain id is pinned: the reader checks it
  *   with `eth_chainId`, and a mismatch, or a domain whose `CHAIN_<chainId>` is
- *   unset, makes every check of a contract account there `unavailable`, logged.
- * - `IDENTITY_POLICY`: `ecdsa-accepted` (default) or `ecdsa-rejected`.
+ *   unset, makes every check there `unavailable` (503), logged: a wallet's too,
+ *   since every check with a chain first asks whether the account has code.
+ * - `IDENTITY_POLICY`: `ecdsa-accepted` (default) or `ecdsa-rejected` (then no
+ *   account proves itself in a domain without a chain: it needs IDENTITY_CHAINS).
  * - `IDENTITY_CALL_GAS`: the gas of each check's `eth_call` (default 30,000,000).
  * - `IDENTITY_CODE_TTL_SECONDS` (300), `IDENTITY_PROOF_TTL_SECONDS` (600: the
  *   off-chain revocation latency of contract accounts), `IDENTITY_REFUSAL_TTL_SECONDS` (5).
@@ -139,15 +149,29 @@ function createIdentity(env: Env): Identity {
 		}
 		entries.push(entry);
 	}
+	// a URL holding a comma would be split here: parseIdentityChains then throws, never misreads it
 	const configs = parseIdentityChains(entries.join(','));
+	if (policy === 'ecdsa-rejected' && configs.size === 0 && unreachable.size === 0) {
+		throw new Error(
+			'IDENTITY_POLICY=ecdsa-rejected needs IDENTITY_CHAINS: without a chain no account could prove itself',
+		);
+	}
 
+	// keyed by the domain (the origin's host), which is what missiv registers under
 	const chains = new Map<string, ChainReader>();
+	const domainOf = (origin: string) => {
+		const domain = new URL(origin).host;
+		if (chains.has(domain)) {
+			throw new Error(`${domain} has more than one identity chain`);
+		}
+		return domain;
+	};
 	for (const [origin, config] of configs) {
 		if (unreachable.has(origin)) {
 			throw new Error(`${origin} has more than one identity chain`);
 		}
 		chains.set(
-			origin,
+			domainOf(origin),
 			jsonRpcChainReader({
 				url: config.url,
 				chainId: config.chainId,
@@ -161,7 +185,7 @@ function createIdentity(env: Env): Identity {
 			console.error(`identity chain of ${origin}: chain ${chainId} has no RPC (CHAIN_${chainId} is unset)`);
 			throw new Error(`CHAIN_${chainId} is unset`);
 		};
-		chains.set(origin, {chainId, getCode: fail, call: fail, blockNumber: fail});
+		chains.set(domainOf(origin), {chainId, getCode: fail, call: fail, blockNumber: fail});
 	}
 
 	const cache = createVerificationCache({
@@ -169,14 +193,26 @@ function createIdentity(env: Env): Identity {
 		positiveTtlMs: seconds(env, 'IDENTITY_PROOF_TTL_SECONDS', 600),
 		negativeTtlMs: seconds(env, 'IDENTITY_REFUSAL_TTL_SECONDS', 5),
 	});
-	return {chainOf: (appOrigin) => chains.get(appOrigin), policy, gas, cache};
+	return {chainOf: (domain) => chains.get(domain), policy, gas, cache};
 }
 
-/** delegated-identity's verdict on a proof, with the identity chain of its app origin (none: `ecrecover` alone). */
-export function verifyOwnership(identity: Identity, proof: OwnershipProof): Promise<VerifiedAccount> {
-	const chain = identity.chainOf(proof.appOrigin);
+/**
+ * delegated-identity's verdict on a proof, with the identity chain of its
+ * domain (none: `ecrecover` alone; under `ecdsa-rejected` nothing, since no
+ * account can prove itself without a chain).
+ */
+export async function verifyOwnership(identity: Identity, proof: OwnershipProof): Promise<VerifiedAccount> {
+	const chain = identity.chainOf(proof.domain);
+	if (!chain && identity.policy === 'ecdsa-rejected') {
+		return {ok: false, reason: 'not-authorized'};
+	}
 	return verifyAccount(
-		proof,
+		{
+			address: proof.address,
+			appOrigin: proof.appOrigin,
+			keySet: proof.keySet,
+			ownershipSignature: proof.ownershipSignature,
+		},
 		chain ? {chain, policy: identity.policy, gas: identity.gas, cache: identity.cache} : undefined,
 	);
 }

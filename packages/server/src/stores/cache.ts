@@ -70,8 +70,8 @@ export function cachedKeyDirectory(
 			forget(action.domain, address);
 			cache.delete(keySetKey(action.domain, keyRef));
 		},
-		async recordVerification(domain, address, keyRef, block) {
-			await keys.recordVerification(domain, address, keyRef, block);
+		async recordVerification(domain, address, keyRef, ownershipSignature, block) {
+			await keys.recordVerification(domain, address, keyRef, ownershipSignature, block);
 			forget(domain, address);
 			cache.delete(keySetKey(domain, keyRef));
 		},

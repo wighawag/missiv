@@ -118,14 +118,17 @@ export function requireAccount(c: Context, domain: string): {account: Address; k
 }
 
 /**
- * Check a domain user's stored ownership proof again, where its app origin has
- * an identity chain (ADR-0007): its account's code decides now, so a key set
+ * Check a domain user's stored ownership proof again, where its domain has an
+ * identity chain (ADR-0007): its account's code decides now, so a key set
  * the account stopped accepting (a Safe that removed the owner who signed, a
  * rotated post-quantum key) is refused `forbidden` within the proof cache's
  * time to live; `unavailable` (503) when the chain cannot be read. The block
  * the code accepted it at is recorded on the key set (`verifiedAtBlock`), for
  * readers. Where no chain is configured nothing is checked: an `ecrecover`
- * proof, checked at registration, does not change.
+ * proof, checked at registration, does not change. Where one is, a wallet is
+ * checked too (whether it has code is how a contract is told from it, and a
+ * 7702 account was a wallet), so an unreadable chain answers 503 to every
+ * account of the domain.
  */
 export async function recheckOwnership(
 	c: Context,
@@ -141,13 +144,14 @@ export async function recheckDomainUser(
 	domainUser: DomainUser,
 	keys: Pick<KeyDirectory, 'recordVerification'>,
 ): Promise<void> {
-	if (!identity.chainOf(domainUser.appOrigin)) {
+	if (!identity.chainOf(domainUser.domain)) {
 		return;
 	}
 	const {block} = await checkOwnership(
 		identity,
 		{
 			address: domainUser.user,
+			domain: domainUser.domain,
 			appOrigin: domainUser.appOrigin,
 			keySet: domainUser.keySet,
 			ownershipSignature: domainUser.ownershipSignature,
@@ -155,7 +159,13 @@ export async function recheckDomainUser(
 		`the account ${domainUser.user} no longer authorizes this key set`,
 	);
 	if (block !== undefined && (domainUser.verifiedAtBlock === undefined || block > domainUser.verifiedAtBlock)) {
-		await keys.recordVerification(domainUser.domain, domainUser.user, domainUser.keyRef, block);
+		await keys.recordVerification(
+			domainUser.domain,
+			domainUser.user,
+			domainUser.keyRef,
+			domainUser.ownershipSignature,
+			block,
+		);
 	}
 }
 

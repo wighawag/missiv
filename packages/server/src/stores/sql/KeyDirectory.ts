@@ -159,14 +159,21 @@ export class SQLKeyDirectory implements KeyDirectory {
 		}
 	}
 
-	/** The account's code accepted the key set's proof at `block`: kept if later than the one recorded. */
-	async recordVerification(domain: string, address: Address, keyRef: String0x, block: number): Promise<void> {
+	/** The account's code accepted the key set's proof at `block`: kept if later, and if the proof is still that one. */
+	async recordVerification(
+		domain: string,
+		address: Address,
+		keyRef: String0x,
+		ownershipSignature: String0x,
+		block: number,
+	): Promise<void> {
 		await this.db
 			.prepare(
 				`UPDATE KeySets SET verifiedAtBlock = ?1
-				WHERE domain = ?2 AND keyRef = ?3 AND user = ?4 AND (verifiedAtBlock IS NULL OR verifiedAtBlock < ?1)`,
+				WHERE domain = ?2 AND keyRef = ?3 AND user = ?4 AND ownershipSignature = ?5
+					AND (verifiedAtBlock IS NULL OR verifiedAtBlock < ?1)`,
 			)
-			.bind(block, domain, keyRef, address)
+			.bind(block, domain, keyRef, address, ownershipSignature)
 			.all();
 	}
 

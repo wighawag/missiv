@@ -6,7 +6,17 @@
 // on a loopback port (`fake-chain.ts`) with delegated-identity's real JSON-RPC
 // reader and verifier.
 import {describe, it, expect, beforeAll, afterAll, beforeEach} from 'vitest';
-import {createVerificationCache, jsonRpcChainReader, type KeySet} from 'delegated-identity';
+import {
+	createVerificationCache,
+	deriveKeySet,
+	jsonRpcChainReader,
+	keySetRef,
+	originPublicKeyPublicationMessage,
+	type KeySet,
+} from 'delegated-identity';
+import {concat, encodeAbiParameters, zeroAddress, type Hex} from 'viem';
+import {generatePrivateKey, privateKeyToAccount} from 'viem/accounts';
+import type {Message, RegisteredKeySet} from '@missiv/common';
 import {
 	IdentityChainUnavailableError,
 	MissivAPIError,
@@ -66,13 +76,14 @@ async function register(
 	user: TestUser,
 	ownershipSignature = user.ownershipSignature,
 	keySet: KeySet = user.keySet,
+	appOrigin = APP_ORIGIN,
 ) {
 	await h.setupDatabase();
 	return h.api.register(
 		{
 			type: 'register',
 			domain: DOMAIN,
-			appOrigin: APP_ORIGIN,
+			appOrigin,
 			address: user.address,
 			keySet: publicOf(keySet),
 			ownershipSignature,
@@ -135,6 +146,20 @@ describe('registration with an identity chain', () => {
 			status: 403,
 			code: 'forbidden',
 		});
+	});
+
+	it('checks every origin of the domain on its chain: an account that moved to code cannot use its old key through another origin', async () => {
+		const walletKey = generatePrivateKey();
+		const S = await chain.createContractUser({walletKey});
+		const wallet = privateKeyToAccount(walletKey);
+		const origin = 'http://test.com';
+		const oldKeyProof = (await wallet.signMessage({
+			message: originPublicKeyPublicationMessage(origin, S.keySet),
+		})) as `0x${string}`;
+		await expect(register(h, S, oldKeyProof, S.keySet, origin)).rejects.toMatchObject({status: 403});
+		// its code decides there too
+		expect(await register(h, S, await S.signPublication(S.keySet, origin), S.keySet, origin)).toMatchObject({ok: true});
+		expect((await keySetOf(h, S))?.verifiedAtBlock).toBe(Number(chain.state.block));
 	});
 
 	it('registers a long signature (opaque bytes: a multi-owner or post-quantum one)', async () => {
@@ -268,6 +293,73 @@ describe('the reader of a contract account', () => {
 		).rejects.toBeInstanceOf(IdentityChainUnavailableError);
 		chain.state.down = false;
 		expect(await openMessage(message, reader(B), h.api, clientIdentity())).toMatchObject({content: 'later'});
+	});
+
+	/** a key set the server hands out for `sender` (its keyRef true to its keys), and a message it signs with it */
+	async function planted(
+		sender: `0x${string}`,
+		ownershipSignature: `0x${string}`,
+		extra: Partial<RegisteredKeySet> = {},
+	) {
+		const keySet = deriveKeySet(generatePrivateKey());
+		const keyRef = await keySetRef(keySet);
+		const registered: RegisteredKeySet = {
+			user: sender,
+			domain: DOMAIN,
+			keyRef,
+			keySet: publicOf(keySet),
+			ownershipSignature,
+			appOrigin: APP_ORIGIN,
+			registered: 0,
+			...extra,
+		};
+		const forger = {address: sender, keySet, keyRef, ownershipSignature} as unknown as TestUser;
+		const message = {...(await h.compose({from: forger, to: B, content: 'planted', scheme: 'pairwise-v1'})), seq: 1, serverTimestamp: 0} as Message;
+		const source = {getKeySet: async () => ({keySet: registered})};
+		return {message, source, registered};
+	}
+
+	it('refuses as unverified a key set planted for a wallet behind an ERC-6492 wrapper (no code: never "revoked")', async () => {
+		const A = await createUser();
+		const wrapped = concat([
+			encodeAbiParameters(
+				[{type: 'address'}, {type: 'bytes'}, {type: 'bytes'}],
+				[zeroAddress, '0x', `0x${'11'.repeat(65)}`],
+			),
+			`0x${'6492'.repeat(16)}`,
+		]).toLowerCase() as Hex;
+		const {message, source} = await planted(A.address, wrapped);
+		const opened = await openMessage(message, reader(B), source, clientIdentity());
+		expect(opened.error?.code).toBe('unverified');
+		expect(opened.content).toBeUndefined();
+	});
+
+	it('shows a key set the server planted for a contract account under the weaker marker only (the documented exception), and a forged message as unverified', async () => {
+		const S = await chain.createContractUser();
+		const stranger = await createUser();
+		const {message, source, registered} = await planted(S.address, `0x${'22'.repeat(65)}`);
+		void stranger;
+		const opened = await openMessage(message, reader(B), source, clientIdentity());
+		expect(opened).toMatchObject({content: 'planted', senderKeyRevoked: {}});
+		const forged = {...message, content: message.content.slice(0, -4) + 'AAAA'};
+		expect((await openMessage(forged, reader(B), source, clientIdentity())).error).toBeDefined();
+		expect(registered.verifiedAtBlock).toBeUndefined();
+	});
+
+	it('gives the weaker marker when the chain refuses the key set at the recorded block too', async () => {
+		const S = await chain.createContractUser();
+		const {message, source} = await planted(S.address, `0x${'33'.repeat(65)}`, {
+			verifiedAtBlock: Number(chain.state.block),
+		});
+		const opened = await openMessage(message, reader(B), source, clientIdentity());
+		expect(opened).toMatchObject({content: 'planted', senderKeyRevoked: {}});
+	});
+
+	it('opened once without the chain, a contract account\'s message is opened again with it', async () => {
+		const S = await chain.createContractUser();
+		const message = await sent(S, 'twice');
+		expect((await openMessage(message, reader(B), h.api)).error?.code).toBe('unverified');
+		expect(await openMessage(message, reader(B), h.api, clientIdentity())).toMatchObject({content: 'twice'});
 	});
 
 	it('never marks a wallet account', async () => {

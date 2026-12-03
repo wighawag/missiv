@@ -167,6 +167,14 @@ describe('a contract account (identity chain, ADR-0007)', () => {
 			await login(room, ws, S);
 			expect(ws.sent.map((m) => JSON.parse(m)).find((m) => 'joined' in m)).toMatchObject({joined: S.address});
 
+			// an unreadable chain: unavailable, never a refusal
+			chain.state.down = true;
+			const {room: down} = createRoom(h, `@${DOMAIN}`, env);
+			const waiting = await connect(down);
+			await login(down, waiting, S);
+			expect(waiting.sent.map((m) => JSON.parse(m))).toContainEqual(expect.objectContaining({code: 'unavailable'}));
+			chain.state.down = false;
+
 			S.rotate();
 			const {room: later} = createRoom(h, `@${DOMAIN}`, env);
 			const refused = await connect(later);

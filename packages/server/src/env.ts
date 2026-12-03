@@ -59,7 +59,8 @@ export type Env = {
 	 * (`game.example`, `https://game.example`, `localhost:5173`); `<domain>=<chainId>`
 	 * takes the RPC from `CHAIN_<chainId>`. The chain id is checked against the
 	 * RPC (`eth_chainId`). A domain not listed accepts wallet (EOA) proofs only, as
-	 * before; for a listed one, an RPC failure answers 503 `unavailable`
+	 * before; for a listed one (every origin of the domain), an RPC failure answers 503 `unavailable` to every
+	 * account there, wallets included (whether an account has code is read on the chain)
 	 */
 	IDENTITY_CHAINS?: string;
 	/** `ecdsa-accepted` (default), or `ecdsa-rejected` once the protocol deactivates ECDSA: then only accounts with code prove themselves */

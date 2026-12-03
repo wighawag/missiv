@@ -726,12 +726,14 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				await register(a, 3000);
 				// a proof ecrecover checked has none
 				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBeUndefined();
-				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), 120);
-				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), 110);
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 120);
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 110);
 				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(120);
 				expect((await stores.keys.getDomainUser(DOMAIN, a)).domainUser?.verifiedAtBlock).toBe(120);
 				// another account's key set is not touched
-				await stores.keys.recordVerification(DOMAIN, address(), hexKey(3000), 200);
+				await stores.keys.recordVerification(DOMAIN, address(), hexKey(3000), SIGNATURE, 200);
+				// nor a proof that is no longer the stored one
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), '0x1234', 300);
 				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(120);
 				// registered again with a new proof: what was verified is the new proof's
 				await stores.keys.register(
@@ -749,6 +751,9 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 					130,
 				);
 				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(130);
+				// and registered again with a proof ecrecover checked: none
+				await register(a, 3000);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBeUndefined();
 			});
 
 			it('remembers a request signature for its window: a second use is refused', async () => {

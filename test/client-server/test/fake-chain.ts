@@ -60,6 +60,8 @@ export async function startFakeChain(options?: {chainId?: number}) {
 			const start = at + signatureOffset * 2;
 			const length = Number(BigInt(`0x${hex.slice(start, start + 64)}`));
 			const signature = hex.slice(start + 64, start + 64 + length * 2);
+			// no code at that block (not deployed yet): nothing to accept it
+			if (account.owners[0].fromBlock > block) return false;
 			const owner = ownerAt(account, block);
 			if (!owner) return false;
 			for (let i = 0; i + 130 <= signature.length; i += 130) {
@@ -141,12 +143,13 @@ export async function startFakeChain(options?: {chainId?: number}) {
 	/**
 	 * A test user whose account is a contract of this chain (deployed now), its
 	 * ownership proof signed by the account's owner; `rotate` replaces the owner
-	 * from the next block on.
+	 * from the next block on. `walletKey`: the address is that key's, as a 7702
+	 * account's (a wallet that moved to code), whose old key can still sign.
 	 */
-	async function createContractUser(): Promise<
+	async function createContractUser(options?: {walletKey?: Hex}): Promise<
 		TestUser & {owner: Owner; rotate(): Owner; sign(keySet: PublicKeySet, owner?: Owner): Promise<Hex>}
 	> {
-		const address = privateKeyToAccount(generatePrivateKey()).address.toLowerCase() as Hex;
+		const address = privateKeyToAccount(options?.walletKey ?? generatePrivateKey()).address.toLowerCase() as Hex;
 		const owner = newOwner();
 		const account: ContractAccount = {owners: [{fromBlock: state.block, owner}]};
 		accounts.set(address, account);

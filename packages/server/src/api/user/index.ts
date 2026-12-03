@@ -43,6 +43,7 @@ export function getUserAPI<CustomEnv extends Env>(options: RouteOptions<CustomEn
 				identityFromEnv(c.get('config').env),
 				{
 					address: action.address,
+					domain: action.domain,
 					appOrigin: action.appOrigin,
 					keySet: action.keySet,
 					ownershipSignature: action.ownershipSignature,
