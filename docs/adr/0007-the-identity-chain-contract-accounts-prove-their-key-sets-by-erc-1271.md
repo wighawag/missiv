@@ -1,0 +1,35 @@
+---
+status: proposed
+---
+
+# The identity chain: contract accounts prove their key sets by ERC-1271, on one chain per app origin
+
+Amends ADR-0003 (one narrow exception, below) and ADR-0004 decision 1 (who may publish a key set). Decided 2026-12-03 for spec `chain-aware-account-verification`, from etherplay-connect's plan `plans/chain-aware-account-verification.md`; the shared conventions (env names, defaults) were set by the session orchestrating missiv, push-notification-server and the trigger service so the three behave the same; the reader's verdict was decided by the human (2026-12-03).
+
+**1. Every ownership proof is checked by delegated-identity's `verifyAccount`, on the app origin's identity chain.** Until now missiv accepted a key set only when the wallet's ownership signature `ecrecover`ed to the account, which excludes every account whose authority is code: a Safe, a 4337 or 7702 account, a frame-transaction account, every post-quantum account. Each app origin now has at most one **identity chain**, configured by whoever deploys the verifier and never named by a client or a proof: on the server `IDENTITY_CHAINS` (`<domain>=<chainId>@<rpcUrl>`, or missiv's `<domain>=<chainId>` with the RPC of `CHAIN_<chainId>`, the variable contract-gated rooms read), on the client `createMissivRegistration({identity: {chain}})`. With a chain, an address without code is still checked by `ecrecover`; an address with code decides alone, by ERC-1271 (ERC-6492 for one not deployed yet), with no `ecrecover` fallback; the chain id is pinned (checked with `eth_chainId`). Without a chain nothing changes: `verifyAccount` without one is the `ecrecover` check missiv always did, so a deployment that configures nothing behaves exactly as before, and contract accounts stay refused. The publication message names no chain (the plan explains why naming one protects nothing): the verifier's choice of chain is the protection.
+
+**2. A chain that cannot be read is `unavailable` (503), never a refusal.** A new error code; the client throws `IdentityChainUnavailableError`, which, like an unreachable server, is no verdict on a message and is retried. A misconfigured chain (wrong chain id, a `CHAIN_<chainId>` unset) is `unavailable` and logged loudly, never read as "no chain".
+
+**3. The server checks a contract account again when a session opens and at a room login.** The proof was checked only at `register`; a key set then stayed current until replaced, so a Safe that removed the owner who signed would keep that owner's key set speaking for it for ever. So, only where the app origin has an identity chain, `POST /api/session` and a room login check the stored proof again (through the cache); with no chain nothing is checked again (an `ecrecover` proof is timeless) and the request path is unchanged. A send is not checked again: it is authorized by its session token (ADR-0006). **The server's revocation latency for a contract account is therefore the positive proof cache's time to live (`IDENTITY_PROOF_TTL_SECONDS`, 600 s by default) plus a session token's hour.** The other caches: whether an address has code, 300 s (`IDENTITY_CODE_TTL_SECONDS`: how late a move to code is noticed); a refusal, 5 s (`IDENTITY_REFUSAL_TTL_SECONDS`); `unavailable`, never. All are delegated-identity's `createVerificationCache`, one per process (per isolate on Cloudflare), and are security parameters. The `eth_call` gas is `IDENTITY_CALL_GAS` (30,000,000: post-quantum verifiers are expensive; the RPC must allow it). `IDENTITY_POLICY` (`ecdsa-accepted`, or `ecdsa-rejected` once the protocol deactivates ECDSA) is global.
+
+**4. The server records the block a contract account's code accepted a key set at.** `verifiedAtBlock` on the key set (migration 0005, nullable): set at `register`, raised by each later check that accepts it, served with the key set by `getDomainUser` and `getKeySet`, absent for an `ecrecover` proof.
+
+**5. The reader shows a message whose sender's account has since stopped accepting its key set as "authorized then, revoked since", proven on chain when it can be.** ERC-1271 answers against current state, so after a contract account rotates its keys or changes owners its old proofs stop verifying, and its old messages would read `unverified`, lumped with forgeries. When the sender's account has code and refuses the key set now, and the message's own signature holds, `openMessage` asks the chain whether the account accepted that key set at `verifiedAtBlock` (an `eth_call` at that block: an archive node for an old one). If it did, the message is shown with `senderKeyRevoked: {authorizedAtBlock}`: proven by the chain, so the server choosing the block cannot fake it. Otherwise (no block, a pruned node, a refusal there) it is shown with `senderKeyRevoked: {}`, the weaker marker "sent by a key this account no longer authorizes", content shown. Never shown as verified.
+
+## The exception to ADR-0003, and the limit
+
+The fallback marker trusts the server for contract accounts only: the client cannot tell "authorized then" from "never authorized", so a server could plant a key set for a Safe and have it shown under the weaker marker. The human chose to show the content anyway, marked; the chain-proven label is what removes the trust where an archive node is available. Even the proven label proves that the KEY was the account's at block B, not that the MESSAGE was written before the revocation: a message's time is its signer's choice (its ULID), so a holder of a revoked key could backdate one, and only the server's ordering (the 10-minute window at send) stands against it. UI copy must not claim more.
+
+## Considered options
+
+- **The chain in the signed publication message**: rejected in the plan; it lets an attacker name the chain where they control the address.
+- **No check after registration**: rejected (decision 3), a removed owner would keep the account's voice for ever.
+- **Checking again on every request**: rejected, a chain round trip (or a cache read) on the send path that ADR-0006 keeps free of reads; the session's hour bounds it instead.
+- **The reader checks at the block the message claims** (its ULID time): rejected, the time is the signer's.
+- **Hide the content behind the marker (strict)**, or **show only the weaker marker with no archive dependency**: offered to the human, who chose the block-B proof with the content shown on fallback.
+
+## Consequences
+
+- A domain whose identity chain is configured can host Safes and post-quantum accounts; its operator needs an RPC that allows `IDENTITY_CALL_GAS` on `eth_call`, and, for the chain-proven label, archive reads on the client's RPC.
+- An ownership signature is opaque bytes of any length up to 49,152 bytes (`MAX_OWNERSHIP_SIGNATURE_BYTES`, what one `eth_call` can carry), no longer capped at the 511 bytes of missiv's generic hex schema.
+- Changing a domain's identity chain is a migration for its contract accounts (their owners there may differ) and nothing for wallets.

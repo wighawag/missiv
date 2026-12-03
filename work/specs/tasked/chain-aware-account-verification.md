@@ -1,18 +1,9 @@
 ---
 title: Chain-aware account verification (ownership proofs of contract accounts, on one identity chain per domain)
 slug: chain-aware-account-verification
-needsAnswers: true
 ---
 
 > Launch snapshot, records intent at creation, NOT maintained. Current truth: `docs/adr/` (decisions) + the code; remaining work: `work/tasks/` tasks. Source plan: etherplay-connect `plans/chain-aware-account-verification.md` (main, d50bf7a), with `plans/post-quantum-readiness.md` and `plans/erc1271-and-safe-sign-in.md`.
-
-<!-- open-questions -->
-
-## Open questions
-
-1. **delegated-identity's final API** (being built by session `pq/delegated-identity`): the exact `verifyAccount` result type, whether a refusal says the account had code (asked; missiv can wrap `getCode` otherwise), the shape of `jsonRpcChainReader`, `createVerificationCache` and the `IDENTITY_CHAINS` parser it ships, and the release version. Not a human question: answered by that release.
-
-<!-- /open-questions -->
 
 ## Problem Statement
 
