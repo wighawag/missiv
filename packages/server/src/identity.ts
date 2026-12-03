@@ -73,10 +73,14 @@ let resolved: {key: string; identity: Identity} | undefined;
  *   unset, makes every check there `unavailable` (503), logged: a wallet's too,
  *   since every check with a chain first asks whether the account has code.
  * - `IDENTITY_POLICY`: `ecdsa-accepted` (default) or `ecdsa-rejected` (then no
- *   account proves itself in a domain without a chain: it needs IDENTITY_CHAINS).
+ *   account proves itself in a domain without a chain).
  * - `IDENTITY_CALL_GAS`: the gas of each check's `eth_call` (default 30,000,000).
  * - `IDENTITY_CODE_TTL_SECONDS` (300), `IDENTITY_PROOF_TTL_SECONDS` (600: the
  *   off-chain revocation latency of contract accounts), `IDENTITY_REFUSAL_TTL_SECONDS` (5).
+ *
+ * Without IDENTITY_CHAINS none of the others is read (the convention missiv
+ * shares with push-notification-server and the trigger service): `ecrecover`
+ * alone, exactly as before.
  *
  * A malformed configuration throws (the request fails `internal`, logged): it
  * is never read as "no chain".
@@ -107,7 +111,18 @@ function seconds(env: Env, name: (typeof ENV_KEYS)[number], fallback: number): n
 	return value * 1000;
 }
 
+/** what a deployment with no IDENTITY_CHAINS gets: `ecrecover` alone, as before, whatever else is set */
+const NO_IDENTITY_CHAIN: Identity = {
+	chainOf: () => undefined,
+	policy: 'ecdsa-accepted',
+	cache: createVerificationCache(),
+};
+
 function createIdentity(env: Env): Identity {
+	// the services' shared convention: no other IDENTITY_* is read without IDENTITY_CHAINS
+	if (!(env.IDENTITY_CHAINS ?? '').trim()) {
+		return NO_IDENTITY_CHAIN;
+	}
 	const policy = (env.IDENTITY_POLICY || 'ecdsa-accepted') as VerificationPolicy;
 	if (policy !== 'ecdsa-accepted' && policy !== 'ecdsa-rejected') {
 		throw new Error(`IDENTITY_POLICY is ecdsa-accepted or ecdsa-rejected, got "${policy}"`);
@@ -151,11 +166,6 @@ function createIdentity(env: Env): Identity {
 	}
 	// a URL holding a comma would be split here: parseIdentityChains then throws, never misreads it
 	const configs = parseIdentityChains(entries.join(','));
-	if (policy === 'ecdsa-rejected' && configs.size === 0 && unreachable.size === 0) {
-		throw new Error(
-			'IDENTITY_POLICY=ecdsa-rejected needs IDENTITY_CHAINS: without a chain no account could prove itself',
-		);
-	}
 
 	// keyed by the domain (the origin's host), which is what missiv registers under
 	const chains = new Map<string, ChainReader>();

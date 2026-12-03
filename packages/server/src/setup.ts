@@ -182,13 +182,13 @@ export async function refuseReplay(c: Context): Promise<void> {
 	if (!requestSignature) {
 		throw new MissivError('unauthenticated', 'the request is not signed');
 	}
-	const accepted = await c
-		.get('config')
-		.stores.keys.acceptRequestSignature(
-			requestSignature.signature,
-			requestSignature.timestamp + DEFAULT_MAX_REQUEST_AGE_MS,
-			Date.now(),
-		);
+	const accepted = await c.get('config').stores.keys.acceptRequestSignature(
+		requestSignature.signature,
+		// kept twice the window: a request accepted at its window's edge may then wait on the
+		// identity chain (ADR-0007) past it, and its replay must still find it here
+		requestSignature.timestamp + 2 * DEFAULT_MAX_REQUEST_AGE_MS,
+		Date.now(),
+	);
 	if (!accepted) {
 		throw new MissivError('conflict', 'this signed request was already accepted');
 	}

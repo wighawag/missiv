@@ -35,17 +35,22 @@ describe('identityFromEnv', () => {
 			identityFromEnv({IDENTITY_CHAINS: 'game.example=10@https://a.example,game.example=11', CHAIN_11: 'https://b'}),
 		).toThrow();
 		expect(() => identityFromEnv({IDENTITY_CHAINS: 'game.example=x@https://a.example'})).toThrow();
-		expect(() => identityFromEnv({IDENTITY_POLICY: 'any'})).toThrow();
+		const chains = {IDENTITY_CHAINS: 'game.example=10@https://rpc.example'};
+		expect(() => identityFromEnv({...chains, IDENTITY_POLICY: 'any'})).toThrow();
 		// a domain written as two origins is two chains for one domain
 		expect(() =>
 			identityFromEnv({
 				IDENTITY_CHAINS: 'https://game.example=10@https://a.example,http://game.example=10@https://a.example',
 			}),
 		).toThrow();
-		// ecdsa-rejected with no chain at all: no account could prove itself
-		expect(() => identityFromEnv({IDENTITY_POLICY: 'ecdsa-rejected'})).toThrow();
-		expect(() => identityFromEnv({IDENTITY_CALL_GAS: '1e9'})).toThrow();
-		expect(() => identityFromEnv({IDENTITY_PROOF_TTL_SECONDS: '-1'})).toThrow();
+		expect(() => identityFromEnv({...chains, IDENTITY_CALL_GAS: '1e9'})).toThrow();
+		expect(() => identityFromEnv({...chains, IDENTITY_PROOF_TTL_SECONDS: '-1'})).toThrow();
+	});
+
+	it('reads no other IDENTITY_* without IDENTITY_CHAINS (exactly as before)', () => {
+		const identity = identityFromEnv({IDENTITY_POLICY: 'ecdsa-rejected', IDENTITY_CALL_GAS: 'x'});
+		expect(identity.policy).toBe('ecdsa-accepted');
+		expect(identity.chainOf('game.example')).toBeUndefined();
 	});
 
 	it('reads the policy and the gas', () => {
