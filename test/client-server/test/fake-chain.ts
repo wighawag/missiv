@@ -146,9 +146,9 @@ export async function startFakeChain(options?: {chainId?: number}) {
 	 * from the next block on. `walletKey`: the address is that key's, as a 7702
 	 * account's (a wallet that moved to code), whose old key can still sign.
 	 */
-	async function createContractUser(options?: {walletKey?: Hex}): Promise<
-		TestUser & {owner: Owner; rotate(): Owner; sign(keySet: PublicKeySet, owner?: Owner): Promise<Hex>}
-	> {
+	async function createContractUser(options?: {
+		walletKey?: Hex;
+	}): Promise<TestUser & {owner: Owner; rotate(): Owner; sign(keySet: PublicKeySet, owner?: Owner): Promise<Hex>}> {
 		const address = privateKeyToAccount(options?.walletKey ?? generatePrivateKey()).address.toLowerCase() as Hex;
 		const owner = newOwner();
 		const account: ContractAccount = {owners: [{fromBlock: state.block, owner}]};

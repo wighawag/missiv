@@ -314,7 +314,11 @@ describe('the reader of a contract account', () => {
 			...extra,
 		};
 		const forger = {address: sender, keySet, keyRef, ownershipSignature} as unknown as TestUser;
-		const message = {...(await h.compose({from: forger, to: B, content: 'planted', scheme: 'pairwise-v1'})), seq: 1, serverTimestamp: 0} as Message;
+		const message = {
+			...(await h.compose({from: forger, to: B, content: 'planted', scheme: 'pairwise-v1'})),
+			seq: 1,
+			serverTimestamp: 0,
+		} as Message;
 		const source = {getKeySet: async () => ({keySet: registered})};
 		return {message, source, registered};
 	}
@@ -355,7 +359,7 @@ describe('the reader of a contract account', () => {
 		expect(opened).toMatchObject({content: 'planted', senderKeyRevoked: {}});
 	});
 
-	it('opened once without the chain, a contract account\'s message is opened again with it', async () => {
+	it("opened once without the chain, a contract account's message is opened again with it", async () => {
 		const S = await chain.createContractUser();
 		const message = await sent(S, 'twice');
 		expect((await openMessage(message, reader(B), h.api)).error?.code).toBe('unverified');
