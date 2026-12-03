@@ -1,5 +1,20 @@
 # @missiv/common
 
+## 0.9.0
+
+### Minor Changes
+
+- bbe6fb9: Contract accounts (Safes, 4337 / 7702 / frame-transaction and post-quantum accounts) can register and message: every ownership proof is checked with delegated-identity 0.3's `verifyAccount`, on the app origin's **identity chain** when one is configured, where the account's code decides by ERC-1271 (ERC-6492 before deployment). With no chain configured nothing changes: wallet accounts only, by `ecrecover`, as before. ADR-0007.
+
+  - `@missiv/common`: the error code `unavailable` (503); `RegisteredKeySet.verifiedAtBlock` and `DomainUser.verifiedAtBlock`; an ownership signature is opaque bytes up to 49,152 bytes (`OwnershipSignatureSchema`, `MAX_OWNERSHIP_SIGNATURE_BYTES`), no longer capped at 511.
+  - `@missiv/server`: `IDENTITY_CHAINS` (`<domain>=<chainId>@<rpcUrl>`, or `<domain>=<chainId>` with the RPC of `CHAIN_<chainId>`), `IDENTITY_POLICY`, `IDENTITY_CALL_GAS` and the security parameters `IDENTITY_PROOF_TTL_SECONDS` (600), `IDENTITY_CODE_TTL_SECONDS` (300), `IDENTITY_REFUSAL_TTL_SECONDS` (5). `register` checks the proof on the chain; opening a session and a room login check a contract account's stored proof again (a Safe that removed the signing owner gets no new session); an unreadable chain answers 503 `unavailable`, never 403. The `KeyDirectory` port gains `recordVerification` and `register`'s `verifiedAtBlock`. Migration `0005_verified_at_block`: run it on Node.js and Bun at start as usual, and apply it to the cf-worker's D1 database with `wrangler d1 migrations apply`.
+  - `@missiv/client`: `createMissivRegistration({identity: {chain}})` gives the app's identity chain to every check (`jsonRpcChainReader` and `createVerificationCache` re-exported from delegated-identity); `verifyOwnership`, `verifyKeySet`, `verifyDomainUser` and `openMessage` take it too, and throw `IdentityChainUnavailableError` when the chain cannot be read. `openMessage` shows a message whose sender's contract account has since stopped accepting its key set with `senderKeyRevoked` (`{authorizedAtBlock}` when the chain proves the account accepted it at the key set's `verifiedAtBlock`, `{}` otherwise), never as verified.
+
+### Patch Changes
+
+- d45bb03: Depend on delegated-identity ^0.3.2. The server's identity-chain reader uses the library's own per-exchange timeout (`timeoutMs`, 10 s) instead of missiv's fetch wrapper: a hung RPC still answers 503 `unavailable`, a contract check making up to three exchanges in a row.
+- 171b3ab: Depend on delegated-identity ^0.3.3: no identity-chain RPC URL reaches a log past its origin. An RPC URL with credentials (`user:password@`) in `IDENTITY_CHAINS`, or in a `CHAIN_<chainId>` it names, is now refused, failing every request that checks a proof until it is fixed: put an API key in the URL's path or query instead.
+
 ## 0.8.0
 
 ### Minor Changes
