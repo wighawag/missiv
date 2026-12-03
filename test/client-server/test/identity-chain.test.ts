@@ -49,6 +49,7 @@ afterAll(async () => {
 beforeEach(() => {
 	chain.state.down = false;
 	chain.state.archive = true;
+	chain.state.failGetCode = false;
 	chain.state.answersChainId = chain.state.chainId;
 });
 
@@ -353,6 +354,36 @@ describe('the reader of a contract account', () => {
 		const opened = await openMessage(message, reader(B), source, clientIdentity());
 		expect(opened.error?.code).toBe('unverified');
 		expect(opened.content).toBeUndefined();
+	});
+
+	/** an ERC-6492 wrapper around junk, as a server could plant for any address */
+	const wrappedJunk = () =>
+		concat([
+			encodeAbiParameters(
+				[{type: 'address'}, {type: 'bytes'}, {type: 'bytes'}],
+				[zeroAddress, '0x', `0x${'11'.repeat(65)}`],
+			),
+			`0x${'6492'.repeat(16)}`,
+		]).toLowerCase() as Hex;
+
+	it("never marks 'counterfactual' (a refused ERC-6492 claim for an address without code at the check) as revoked", async () => {
+		// its code appears only after the block the check reads
+		const S = await chain.createContractUser({deployedAt: chain.state.block + 10n});
+		const {message, source} = await planted(S.address, wrappedJunk());
+		const opened = await openMessage(message, reader(B), source, clientIdentity());
+		expect(opened.error?.code).toBe('unverified');
+	});
+
+	it('never marks a refusal whose account the library could not tell (its code read failed) as revoked', async () => {
+		const S = await chain.createContractUser();
+		const {message, source} = await planted(S.address, wrappedJunk());
+		chain.state.failGetCode = true;
+		try {
+			const opened = await openMessage(message, reader(B), source, clientIdentity());
+			expect(opened.error?.code).toBe('unverified');
+		} finally {
+			chain.state.failGetCode = false;
+		}
 	});
 
 	it('shows a key set the server planted for a contract account under the weaker marker only (the documented exception), and a forged message as unverified', async () => {

@@ -37,6 +37,8 @@ export async function startFakeChain(options?: {chainId?: number}) {
 		archive: true,
 		/** true: every request fails (HTTP 503) */
 		down: false,
+		/** true: eth_getCode fails (a JSON-RPC error), everything else answers */
+		failGetCode: false,
 		calls: [] as string[],
 	};
 	const accounts = new Map<string, ContractAccount>();
@@ -93,6 +95,7 @@ export async function startFakeChain(options?: {chainId?: number}) {
 			case 'eth_blockNumber':
 				return `0x${state.block.toString(16)}`;
 			case 'eth_getCode': {
+				if (state.failGetCode) throw {code: -32000, message: 'eth_getCode failed'};
 				const block = blockOf(params[1]);
 				const account = accounts.get(String(params[0]).toLowerCase());
 				return account && account.owners[0].fromBlock <= block ? '0x6080604052' : '0x';
@@ -148,10 +151,12 @@ export async function startFakeChain(options?: {chainId?: number}) {
 	 */
 	async function createContractUser(options?: {
 		walletKey?: Hex;
+		/** the block its code appears at (default: now) */
+		deployedAt?: bigint;
 	}): Promise<TestUser & {owner: Owner; rotate(): Owner; sign(keySet: PublicKeySet, owner?: Owner): Promise<Hex>}> {
 		const address = privateKeyToAccount(options?.walletKey ?? generatePrivateKey()).address.toLowerCase() as Hex;
 		const owner = newOwner();
-		const account: ContractAccount = {owners: [{fromBlock: state.block, owner}]};
+		const account: ContractAccount = {owners: [{fromBlock: options?.deployedAt ?? state.block, owner}]};
 		accounts.set(address, account);
 		const originPrivateKey = generatePrivateKey();
 		const keySet = deriveKeySet(originPrivateKey);

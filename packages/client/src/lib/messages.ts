@@ -593,9 +593,11 @@ export async function openMessage(
 
 /**
  * Whether `address` has code now on the identity chain: the revoked marker is
- * for a contract account only. A refusal by "the account's code" can also come
- * from an ERC-6492 wrapper naming an address without any (a wallet's, or none
- * at all), which must read as never the sender's. Throws
+ * for a contract account only. delegated-identity (0.3.1) says `account:
+ * 'contract'` only for an address with code at the check's block (a refused
+ * ERC-6492 claim for one without is `'counterfactual'`, and a refusal whose
+ * code read failed names no account: neither is ever marked); this reads the
+ * code again now, as defence in depth. Throws
  * `IdentityChainUnavailableError` when the chain cannot say.
  */
 async function hasCode(address: Address, identity: IdentityOptions | undefined): Promise<boolean> {
