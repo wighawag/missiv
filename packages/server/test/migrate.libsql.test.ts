@@ -53,8 +53,8 @@ describe('migration 0003_inbox_version on a database with Inbox rows', () => {
 		await insertRow(db, OTHER_USER, 2, 1, 0);
 		await insertRow(db, USER, 3, 5, 2);
 
-		// 0004_read_receipts follows: existing rows hold no read receipt
-		expect(await migrate(db)).toEqual(['0003_inbox_version', '0004_read_receipts']);
+		// 0004_read_receipts follows: existing rows hold no read receipt; then 0005_verified_at_block
+		expect(await migrate(db)).toEqual(['0003_inbox_version', '0004_read_receipts', '0005_verified_at_block']);
 		// applied once: a second start has nothing to do
 		expect(await migrate(db)).toEqual([]);
 

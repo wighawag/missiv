@@ -9,7 +9,15 @@
 // `Message`): one ciphertext per message, signed once, `pairwise-v1` or
 // `clear`. `composeMessage` / `composeIntroduction` build one to send,
 // `openMessage` reads one, fetching the sender's key set by `senderKeyRef`.
-import { keySetRef, recoverAccount } from 'delegated-identity';
+import {
+	createVerificationCache,
+	keySetRef,
+	verifyAccount,
+	type ChainReader,
+	type VerificationCache,
+	type VerificationPolicy,
+	type VerifiedAccount
+} from 'delegated-identity';
 import {
 	conversationIDOf,
 	decryptPairwise,
@@ -59,24 +67,99 @@ export function sameKeySet(a: PublicKeySet, b: PublicKeySet): boolean {
 	);
 }
 
-const proofCache = new Map<string, Promise<boolean>>();
+// the identity chain's reader and cache, delegated-identity's, for the app to build `IdentityOptions` with
+export {
+	createVerificationCache,
+	jsonRpcChainReader,
+	type ChainReader,
+	type VerificationCache
+} from 'delegated-identity';
 
 /**
- * Whether `keySet` is a key set `address` authorized for an app of `domain`:
- * the ownership proof recovers `address` for `appOrigin` (delegated-identity's
- * `recoverAccount`), and `appOrigin` is an origin of `domain`. The server's word
- * is never enough.
+ * The app's identity chain (ADR-0007), where the client checks the ownership
+ * proof of an account whose authority is code (a Safe, a 4337, 7702,
+ * frame-transaction or post-quantum account) by ERC-1271: the APP's choice (one
+ * chain per app domain), never one the server names. Without `chain` only
+ * `ecrecover` proves an account, as before: a contract account's key set is
+ * never verified.
  */
-export function verifyOwnership(proof: {
+export type IdentityOptions = {
+	/** a reader of the identity chain: delegated-identity's `jsonRpcChainReader({url, chainId})`, or one over the app's own client */
+	chain?: ChainReader;
+	/** `ecdsa-accepted` (default) or `ecdsa-rejected` */
+	policy?: VerificationPolicy;
+	/** the gas limit of each check's `eth_call` (default 30,000,000) */
+	gas?: bigint;
+	/**
+	 * where verdicts are reused (`createVerificationCache`); by default one per
+	 * page. Its time to live of an accepted contract proof (10 min) is how long a
+	 * key the account removed still reads as verified here
+	 */
+	cache?: VerificationCache;
+};
+
+let defaultCache: VerificationCache | undefined;
+
+function verificationOptions(identity: IdentityOptions | undefined) {
+	if (!identity?.chain) {
+		if (identity?.policy === 'ecdsa-rejected') {
+			// a configuration error, said once and loudly rather than every proof read as unverified
+			throw new Error(
+				"the 'ecdsa-rejected' policy needs the identity chain: without one no account could prove itself"
+			);
+		}
+		return undefined;
+	}
+	return {
+		chain: identity.chain,
+		policy: identity.policy,
+		gas: identity.gas,
+		cache: identity.cache ?? (defaultCache ??= createVerificationCache())
+	};
+}
+
+/** An ownership proof as the server returns it with a key set. */
+export type OwnershipProof = {
 	address: Address;
 	domain: string;
 	keySet: PublicKeySet;
 	appOrigin: string;
 	ownershipSignature: `0x${string}`;
-}): Promise<boolean> {
+};
+
+/** what `ecrecover` proved: true for ever, so kept for the page's life */
+const ecdsaProofs = new Map<string, Promise<VerifiedAccount>>();
+
+/**
+ * delegated-identity's verdict on an ownership proof, `appOrigin` an origin of
+ * `domain` (else `not-authorized`), on the app's identity chain when it gives
+ * one. `unavailable` (the chain could not be read) is a verdict on nothing.
+ */
+export async function checkOwnership(
+	proof: OwnershipProof,
+	identity?: IdentityOptions,
+	atBlock?: bigint
+): Promise<VerifiedAccount> {
+	if (!isOriginOfDomain(proof.appOrigin, proof.domain)) {
+		return { ok: false, reason: 'not-authorized' };
+	}
+	const options = verificationOptions(identity);
+	const check = () =>
+		verifyAccount(
+			{
+				address: proof.address,
+				appOrigin: proof.appOrigin,
+				keySet: proof.keySet,
+				ownershipSignature: proof.ownershipSignature
+			},
+			atBlock === undefined ? options : { ...options, atBlock }
+		).catch((): VerifiedAccount => ({ ok: false, reason: 'malformed' }));
+	if (options?.chain) {
+		// delegated-identity's cache holds what the chain said, for its lifetimes
+		return check();
+	}
 	const cacheID = [
 		proof.address,
-		proof.domain,
 		proof.keySet?.signing?.publicKey,
 		proof.keySet?.encryption?.publicKey,
 		proof.appOrigin,
@@ -84,26 +167,38 @@ export function verifyOwnership(proof: {
 	]
 		.join(':')
 		.toLowerCase();
-	let verified = proofCache.get(cacheID);
+	let verified = ecdsaProofs.get(cacheID);
 	if (!verified) {
-		verified = (async () => {
-			if (!isOriginOfDomain(proof.appOrigin, proof.domain)) {
-				return false;
-			}
-			try {
-				const recovered = await recoverAccount({
-					appOrigin: proof.appOrigin,
-					keySet: proof.keySet,
-					ownershipSignature: proof.ownershipSignature
-				});
-				return recovered === proof.address.toLowerCase();
-			} catch {
-				return false;
-			}
-		})();
-		proofCache.set(cacheID, verified);
+		verified = check();
+		ecdsaProofs.set(cacheID, verified);
 	}
 	return verified;
+}
+
+/** Thrown when a verdict needs the identity chain and the chain cannot be read: not a verdict, retried later. */
+export class IdentityChainUnavailableError extends Error {
+	constructor() {
+		super('the identity chain is unavailable: the ownership proof cannot be checked now');
+		this.name = 'IdentityChainUnavailableError';
+	}
+}
+
+/**
+ * Whether `keySet` is a key set `address` authorized for an app of `domain`:
+ * the ownership proof is `address`'s for `appOrigin` (delegated-identity's
+ * `verifyAccount`, on the app's identity chain when `identity` gives one), and
+ * `appOrigin` is an origin of `domain`. The server's word is never enough.
+ * Throws `IdentityChainUnavailableError` when the chain cannot be read.
+ */
+export async function verifyOwnership(
+	proof: OwnershipProof,
+	identity?: IdentityOptions
+): Promise<boolean> {
+	const verdict = await checkOwnership(proof, identity);
+	if (!verdict.ok && verdict.reason === 'unavailable') {
+		throw new IdentityChainUnavailableError();
+	}
+	return verdict.ok;
 }
 
 /**
@@ -116,8 +211,25 @@ export async function verifyKeySet(
 		RegisteredKeySet,
 		'user' | 'domain' | 'keyRef' | 'keySet' | 'ownershipSignature' | 'appOrigin'
 	>,
-	expected: { address: Address; domain: string; keyRef?: string }
+	expected: { address: Address; domain: string; keyRef?: string },
+	identity?: IdentityOptions
 ): Promise<boolean> {
+	return (await checkKeySet(registered, expected, identity)) === true;
+}
+
+/**
+ * `verifyKeySet`'s verdict: true, false, or delegated-identity's refusal of
+ * the ownership proof alone (the key set otherwise what it claims), for
+ * `openMessage` to tell a contract account that no longer accepts the proof.
+ */
+async function checkKeySet(
+	registered: Pick<
+		RegisteredKeySet,
+		'user' | 'domain' | 'keyRef' | 'keySet' | 'ownershipSignature' | 'appOrigin'
+	>,
+	expected: { address: Address; domain: string; keyRef?: string },
+	identity: IdentityOptions | undefined
+): Promise<true | false | (VerifiedAccount & { ok: false })> {
 	if (
 		registered.user.toLowerCase() !== expected.address.toLowerCase() ||
 		registered.domain !== expected.domain ||
@@ -132,21 +244,37 @@ export async function verifyKeySet(
 	} catch {
 		return false;
 	}
-	return verifyOwnership({
-		address: registered.user,
-		domain: registered.domain,
-		keySet: registered.keySet,
-		appOrigin: registered.appOrigin,
-		ownershipSignature: registered.ownershipSignature
-	});
+	const verdict = await checkOwnership(
+		{
+			address: registered.user,
+			domain: registered.domain,
+			keySet: registered.keySet,
+			appOrigin: registered.appOrigin,
+			ownershipSignature: registered.ownershipSignature
+		},
+		identity
+	);
+	if (verdict.ok) {
+		return true;
+	}
+	if (verdict.reason === 'unavailable') {
+		throw new IdentityChainUnavailableError();
+	}
+	return verdict;
 }
 
-/** Whether a domain user the server returned is what it claims: its current key set proven by its wallet, for its domain. */
+/**
+ * Whether a domain user the server returned is what it claims: its current key
+ * set proven by its wallet (on the app's identity chain, `identity`, for a
+ * contract account), for its domain. Throws `IdentityChainUnavailableError`
+ * when the chain cannot be read.
+ */
 export function verifyDomainUser(
 	domainUser: DomainUser,
-	expected: { address: Address; domain: string }
+	expected: { address: Address; domain: string },
+	identity?: IdentityOptions
 ): Promise<boolean> {
-	return verifyKeySet(domainUser, expected);
+	return verifyKeySet(domainUser, expected, identity);
 }
 
 export type MessageErrorCode =
@@ -292,7 +420,22 @@ function fetchKeySet(
 /** A message as the client shows it: its text, or why it cannot be shown. */
 export type OpenedMessage = Omit<Message, 'content'> &
 	(
-		| { content: string; error?: undefined }
+		| {
+				content: string;
+				error?: undefined;
+				/**
+				 * set when the sender is a contract account (checked on the app's identity
+				 * chain) that no longer accepts the key set that signed this message: a key
+				 * the account authorized and has since removed or rotated (ADR-0007). With
+				 * `authorizedAtBlock`, the chain itself proved the account accepted that key
+				 * set at that block ("authorized at block B, revoked since"); without it,
+				 * only the server's check at registration vouches for it (weaker: show it
+				 * as "sent by a key this account no longer authorizes"). Either way it
+				 * proves the KEY was the account's, not that the message was written before
+				 * the revocation (its time is the signer's). Never show it as verified.
+				 */
+				senderKeyRevoked?: { authorizedAtBlock?: number };
+		  }
 		| { content?: undefined; error: { code: MessageErrorCode; message: string } }
 	);
 
@@ -312,12 +455,20 @@ const openedCache = new Map<string, OpenedMessage>();
  * read with the reader's key set (another keyID, a replaced key set, a
  * tampered ciphertext, an unknown scheme) is `undecryptable`. Neither is
  * thrown. A `getKeySet` that throws (the server unreachable) is not a verdict
- * on the message: it is thrown, and nothing is cached, so a later call retries.
+ * on the message: it is thrown, and nothing is cached, so a later call retries;
+ * so is an identity chain that cannot be read (`IdentityChainUnavailableError`).
+ *
+ * With `identity` (the app's identity chain, ADR-0007), a contract account's
+ * key set is checked by its code, now: a message signed by a key set its
+ * account has since stopped accepting is shown with `senderKeyRevoked` (proven
+ * on chain at `verifiedAtBlock` when the chain can say), never as unverified
+ * and never as verified.
  */
 export async function openMessage(
 	message: Message,
 	reader: { address: Address; domain: string } & AccountKeys,
-	keySets: KeySetSource
+	keySets: KeySetSource,
+	identity?: IdentityOptions
 ): Promise<OpenedMessage> {
 	const readerKeys = reader.keySet;
 	// everything the verdict depends on: every signed field, and whose keys read it
@@ -336,7 +487,9 @@ export async function openMessage(
 		reader.domain,
 		readerKeys.encryption.publicKey
 	]);
-	const cached = openedCache.get(cacheID);
+	// a verdict the chain gave may change (an account revokes a key), and one opened without the
+	// chain says nothing of a contract account: only what ecrecover decided is reused
+	const cached = identity?.chain ? undefined : openedCache.get(cacheID);
 	if (cached) {
 		return cached;
 	}
@@ -366,17 +519,35 @@ export async function openMessage(
 			return unverified();
 		}
 		const senderKeySet = await fetchKeySet(keySets, valid.domain, valid.senderKeyRef);
-		if (
-			!senderKeySet ||
-			!(await verifyKeySet(senderKeySet, {
-				address: valid.sender,
-				domain: valid.domain,
-				keyRef: valid.senderKeyRef
-			})) ||
-			!(await verifyMessage(valid, senderKeySet.keySet.signing.publicKey))
-		) {
+		if (!senderKeySet) {
 			return unverified();
 		}
+		const keyVerdict = await checkKeySet(
+			senderKeySet,
+			{ address: valid.sender, domain: valid.domain, keyRef: valid.senderKeyRef },
+			identity
+		);
+		let revoked: { authorizedAtBlock?: number } | undefined;
+		if (keyVerdict !== true) {
+			// only a contract account's code refusing it now: anything else was never the sender's
+			if (
+				keyVerdict === false ||
+				keyVerdict.reason !== 'not-authorized' ||
+				keyVerdict.account !== 'contract' ||
+				!(await hasCode(valid.sender, identity))
+			) {
+				return unverified();
+			}
+			revoked = await authorizedThen(senderKeySet, identity);
+		}
+		if (!(await verifyMessage(valid, senderKeySet.keySet.signing.publicKey))) {
+			return unverified();
+		}
+		const shown = (text: string): OpenedMessage => ({
+			...rest,
+			content: text,
+			...(revoked ? { senderKeyRevoked: revoked } : {})
+		});
 		if (valid.scheme === 'clear') {
 			// a clear message is shown only to a member of its conversation: one the
 			// server moved in from a conversation the reader is not in is refused, as
@@ -384,7 +555,7 @@ export async function openMessage(
 			if (pair && !members?.includes(reader.address.toLowerCase() as Address)) {
 				return unverified();
 			}
-			return { ...rest, content: valid.content };
+			return shown(valid.content);
 		}
 		const keyRefs = keyRefsOfPairwiseKeyID(valid.keyID);
 		const readerKeyRef = await keyRefOf(readerKeys);
@@ -408,11 +579,65 @@ export async function openMessage(
 				readerKeys.encryption.privateKey,
 				otherEncryptionKey
 			);
-			return { ...rest, content: text };
+			return shown(text);
 		} catch {
 			return undecryptable();
 		}
 	})();
-	openedCache.set(cacheID, opened);
+	if (!identity?.chain) {
+		// a verdict the chain gave may change (an account revokes a key): only ecrecover's is kept
+		openedCache.set(cacheID, opened);
+	}
 	return opened;
+}
+
+/**
+ * Whether `address` has code now on the identity chain: the revoked marker is
+ * for a contract account only. delegated-identity (0.3.1) says `account:
+ * 'contract'` only for an address with code at the check's block (a refused
+ * ERC-6492 claim for one without is `'counterfactual'`, and a refusal whose
+ * code read failed names no account: neither is ever marked); this reads the
+ * code again now, as defence in depth. Throws
+ * `IdentityChainUnavailableError` when the chain cannot say.
+ */
+async function hasCode(address: Address, identity: IdentityOptions | undefined): Promise<boolean> {
+	if (!identity?.chain) {
+		return false;
+	}
+	let code: string | undefined | null;
+	try {
+		code = await identity.chain.getCode(address);
+	} catch {
+		throw new IdentityChainUnavailableError();
+	}
+	return !(code === undefined || code === null || code === '' || code === '0x');
+}
+
+/**
+ * A contract account refuses its key set now: did it accept it at the block the
+ * server last found it accepted (`verifiedAtBlock`)? Asked of the chain (an
+ * archive node, for an old block), so the server choosing the block cannot fake
+ * it: `{authorizedAtBlock}` if so; `{}` (only the server's check vouches for
+ * it) when there is no such block, the chain refuses it there or cannot say.
+ */
+async function authorizedThen(
+	registered: RegisteredKeySet,
+	identity: IdentityOptions | undefined
+): Promise<{ authorizedAtBlock?: number }> {
+	const block = registered.verifiedAtBlock;
+	if (block === undefined || !Number.isSafeInteger(block) || block < 0) {
+		return {};
+	}
+	const verdict = await checkOwnership(
+		{
+			address: registered.user,
+			domain: registered.domain,
+			keySet: registered.keySet,
+			appOrigin: registered.appOrigin,
+			ownershipSignature: registered.ownershipSignature
+		},
+		identity,
+		BigInt(block)
+	);
+	return verdict.ok && verdict.via === 'contract' ? { authorizedAtBlock: block } : {};
 }

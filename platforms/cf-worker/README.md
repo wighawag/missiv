@@ -56,6 +56,8 @@ PUSH_SERVER_URL = "https://push.example.com"         # push-notification-server 
 # PUSH_SKIP_WHEN_ONLINE = "true"                     # no Web Push to a recipient whose inbox socket is open
 # INBOX_TRANSPORTS = "socket,poll"                   # the default; on Cloudflare the socket is the cheaper one
 # CHAIN_<chainId> = "https://rpc.example"            # a chain's JSON-RPC, for contract-gated rooms
+# IDENTITY_CHAINS = "game.example=1@https://rpc.example" # identity chain per app domain (ADR-0007): Safes, post-quantum accounts
+# IDENTITY_PROOF_TTL_SECONDS = "600"                 # SECURITY: a contract account's revocation latency (plus a session's hour)
 # RATE_LIMIT_SEND_BURST = "20"                       # per-account sends: burst, and refill per second (1)
 # RATE_LIMIT_IP_BURST = "30"                         # per-IP /session + register: burst, and refill per second (0.5)
 ```

@@ -13,6 +13,8 @@ import {
 	verifyRequestSignature,
 } from 'delegated-identity';
 import {MissivError} from './errors.js';
+import {checkOwnership, identityFromEnv} from './identity.js';
+import type {KeyDirectory} from './stores/ports.js';
 import {verifySessionToken, type SessionClaims, type SessionRefusal} from './session.js';
 
 export type SetupOptions<CustomEnv extends Env = Record<string, any>> = {
@@ -116,6 +118,59 @@ export function requireAccount(c: Context, domain: string): {account: Address; k
 }
 
 /**
+ * Check a domain user's stored ownership proof again, where its domain has an
+ * identity chain (ADR-0007): its account's code decides now, so a key set
+ * the account stopped accepting (a Safe that removed the owner who signed, a
+ * rotated post-quantum key) is refused `forbidden` within the proof cache's
+ * time to live; `unavailable` (503) when the chain cannot be read. The block
+ * the code accepted it at is recorded on the key set (`verifiedAtBlock`), for
+ * readers. Where no chain is configured nothing is checked: an `ecrecover`
+ * proof, checked at registration, does not change. Where one is, a wallet is
+ * checked too (whether it has code is how a contract is told from it, and a
+ * 7702 account was a wallet), so an unreadable chain answers 503 to every
+ * account of the domain.
+ */
+export async function recheckOwnership(
+	c: Context,
+	domainUser: DomainUser,
+	keys: KeyDirectory = c.get('config').stores.keys,
+): Promise<void> {
+	await recheckDomainUser(identityFromEnv(c.get('config').env), domainUser, keys);
+}
+
+/** `recheckOwnership`, for a caller with no request context (a room's login). */
+export async function recheckDomainUser(
+	identity: ReturnType<typeof identityFromEnv>,
+	domainUser: DomainUser,
+	keys: Pick<KeyDirectory, 'recordVerification'>,
+): Promise<void> {
+	// with no chain nothing changes, unless ecdsa-rejected: then a wallet's old proof no longer counts either
+	if (!identity.chainOf(domainUser.domain) && identity.policy !== 'ecdsa-rejected') {
+		return;
+	}
+	const {block} = await checkOwnership(
+		identity,
+		{
+			address: domainUser.user,
+			domain: domainUser.domain,
+			appOrigin: domainUser.appOrigin,
+			keySet: domainUser.keySet,
+			ownershipSignature: domainUser.ownershipSignature,
+		},
+		`the account ${domainUser.user} no longer authorizes this key set`,
+	);
+	if (block !== undefined && (domainUser.verifiedAtBlock === undefined || block > domainUser.verifiedAtBlock)) {
+		await keys.recordVerification(
+			domainUser.domain,
+			domainUser.user,
+			domainUser.keyRef,
+			domainUser.ownershipSignature,
+			block,
+		);
+	}
+}
+
+/**
  * Refuse a request whose signature was already accepted: for the routes that must
  * not run twice (a replayed session request would hand out a second token, a
  * replayed registration could make a replaced key set current again). A send
@@ -127,13 +182,14 @@ export async function refuseReplay(c: Context): Promise<void> {
 	if (!requestSignature) {
 		throw new MissivError('unauthenticated', 'the request is not signed');
 	}
-	const accepted = await c
-		.get('config')
-		.stores.keys.acceptRequestSignature(
-			requestSignature.signature,
-			requestSignature.timestamp + DEFAULT_MAX_REQUEST_AGE_MS,
-			Date.now(),
-		);
+	const accepted = await c.get('config').stores.keys.acceptRequestSignature(
+		requestSignature.signature,
+		// kept twice the window, and at least a window from now: a request accepted at its
+		// window's edge may then wait on the identity chain (ADR-0007) past it, and its replay,
+		// which may have waited as long, must still find it here
+		Math.max(requestSignature.timestamp + 2 * DEFAULT_MAX_REQUEST_AGE_MS, Date.now() + DEFAULT_MAX_REQUEST_AGE_MS),
+		Date.now(),
+	);
 	if (!accepted) {
 		throw new MissivError('conflict', 'this signed request was already accepted');
 	}

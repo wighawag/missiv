@@ -4,6 +4,9 @@ import {RateLimiterClient} from './RateLimiter.js';
 import {ClientMessageType, HEARTBEAT_PING, HEARTBEAT_PONG, ServerMessageType} from '@missiv/common';
 import {verifyRequestSignature} from 'delegated-identity';
 import {Env} from './env.js';
+import {identityFromEnv} from './identity.js';
+import {recheckDomainUser} from './setup.js';
+import {MissivError} from './errors.js';
 import {createCurriedJSONRPC} from 'remote-procedure-call';
 import {Methods} from 'eip-1193';
 import {RemoteSQL} from 'remote-sql';
@@ -362,6 +365,16 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		}
 		if (session.address === domainUser.user) {
 			return;
+		}
+		// a contract account checked again on its identity chain, as a session's opening is (ADR-0007)
+		try {
+			await recheckDomainUser(identityFromEnv(this.env), domainUser, this.dbStorage);
+		} catch (err) {
+			if (err instanceof MissivError) {
+				this.send(ws, {error: err.message, code: err.code});
+				return;
+			}
+			throw err;
 		}
 
 		let authorized = false;

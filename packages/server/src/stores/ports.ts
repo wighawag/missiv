@@ -34,8 +34,29 @@ export type ConversationKey = {domain: string; namespace: string; conversationID
  * directory on every platform (D1 on Cloudflare).
  */
 export interface KeyDirectory {
-	/** register (or replace) the current key set of (address, domain); 409 `conflict` for a key set of another (user, domain) */
-	register(address: Address, keyRef: String0x, timestampMS: number, action: ActionRegisterDomainUser): Promise<void>;
+	/**
+	 * register (or replace) the current key set of (address, domain); 409 `conflict` for a key set of another (user, domain).
+	 * `verifiedAtBlock`: the block the account's code accepted the proof at, for a contract account (`recordVerification`)
+	 */
+	register(
+		address: Address,
+		keyRef: String0x,
+		timestampMS: number,
+		action: ActionRegisterDomainUser,
+		verifiedAtBlock?: number,
+	): Promise<void>;
+	/**
+	 * record that the account's code accepted the key set's ownership proof `ownershipSignature` at
+	 * `block` (ADR-0007): its `verifiedAtBlock` becomes `block` if that is later and the stored proof is
+	 * still that one (a registration may have replaced it meanwhile), and stays otherwise
+	 */
+	recordVerification(
+		domain: string,
+		address: Address,
+		keyRef: String0x,
+		ownershipSignature: String0x,
+		block: number,
+	): Promise<void>;
 	editUser(address: Address, timestampMS: number, action: ActionEditDomainUser): Promise<void>;
 	/** the account's current key set in the domain and its profile there */
 	getDomainUser(domain: string, address: Address): Promise<ResponseGetDomainUser>;

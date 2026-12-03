@@ -720,6 +720,45 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				expect((await stores.keys.getDomainUserBySigningKey(hexKey(2001))).domainUser?.user).toBe(a);
 			});
 
+			it('records the latest block a contract account accepted a key set at (verifiedAtBlock, ADR-0007)', async () => {
+				const {stores, register} = await setup();
+				const a = address();
+				await register(a, 3000);
+				// a proof ecrecover checked has none
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBeUndefined();
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 120);
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 110);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(120);
+				expect((await stores.keys.getDomainUser(DOMAIN, a)).domainUser?.verifiedAtBlock).toBe(120);
+				// another account's key set is not touched
+				await stores.keys.recordVerification(DOMAIN, address(), hexKey(3000), SIGNATURE, 200);
+				// nor a proof that is no longer the stored one
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), '0x1234', 300);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(120);
+				// registered again with a new proof: what was verified is the new proof's
+				await stores.keys.register(
+					a,
+					hexKey(3000),
+					0,
+					{
+						type: 'register',
+						domain: DOMAIN,
+						appOrigin: `https://${DOMAIN}`,
+						address: a,
+						keySet: {signing: {publicKey: hexKey(3001)}, encryption: {publicKey: hexKey(3002)}},
+						ownershipSignature: OTHER_SIGNATURE,
+					},
+					130,
+				);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(130);
+				// a check of the replaced proof that lands after the registration records nothing
+				await stores.keys.recordVerification(DOMAIN, a, hexKey(3000), SIGNATURE, 300);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBe(130);
+				// and registered again with a proof ecrecover checked: none
+				await register(a, 3000);
+				expect((await stores.keys.getKeySet(DOMAIN, hexKey(3000))).keySet?.verifiedAtBlock).toBeUndefined();
+			});
+
 			it('remembers a request signature for its window: a second use is refused', async () => {
 				const {stores} = await setup();
 				expect(await stores.keys.acceptRequestSignature('sig', 100, 0)).toBe(true);

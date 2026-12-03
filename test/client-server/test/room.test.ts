@@ -1,6 +1,7 @@
 // The Room driven directly on fake sockets, against the harness's database: no
 // platform, no port.
 import {describe, it, expect, beforeEach} from 'vitest';
+import {startFakeChain} from './fake-chain.js';
 import {Room, createInProcessRooms} from '@missiv/server';
 import {signRequest} from 'delegated-identity';
 import {
@@ -17,7 +18,7 @@ import type {KeySet} from 'delegated-identity';
 
 type FakeSocket = {sent: string[]; send(m: string): void; close(): void};
 
-function createRoom(h: Harness, name: string) {
+function createRoom(h: Harness, name: string, env: Record<string, string> = {}) {
 	const stored = new Map<string, unknown>();
 	class TestRoom extends (Room as any) {
 		getDB() {
@@ -48,7 +49,7 @@ function createRoom(h: Harness, name: string) {
 			return f();
 		}
 	}
-	const room: any = new TestRoom({});
+	const room: any = new TestRoom(env);
 	room.instantiate();
 	const [domain, authorization] = name.slice(1).split('!');
 	room.identifier = {
@@ -134,6 +135,56 @@ describe('public room', () => {
 		const again = await connect(room);
 		await login(room, again, A, replacement);
 		expect(again.sent.map((m) => JSON.parse(m)).find((m) => 'joined' in m)).toMatchObject({joined: A.address});
+	});
+});
+
+describe('a contract account (identity chain, ADR-0007)', () => {
+	it('logs in while its code accepts the key set, and is refused once it does not', async () => {
+		const chain = await startFakeChain();
+		try {
+			const env = {
+				IDENTITY_CHAINS: `${DOMAIN}=${chain.state.chainId}@${chain.url}`,
+				IDENTITY_PROOF_TTL_SECONDS: '0',
+				IDENTITY_CODE_TTL_SECONDS: '0',
+				IDENTITY_REFUSAL_TTL_SECONDS: '0',
+			};
+			const h = createHarness(env);
+			await h.setupDatabase();
+			const S = await chain.createContractUser();
+			await h.api.register(
+				{
+					type: 'register',
+					domain: DOMAIN,
+					appOrigin: APP_ORIGIN,
+					address: S.address,
+					keySet: publicOf(S.keySet),
+					ownershipSignature: S.ownershipSignature,
+				},
+				{privateKey: S.keySet.signing.privateKey},
+			);
+			const {room} = createRoom(h, `@${DOMAIN}`, env);
+			const ws = await connect(room);
+			await login(room, ws, S);
+			expect(ws.sent.map((m) => JSON.parse(m)).find((m) => 'joined' in m)).toMatchObject({joined: S.address});
+
+			// an unreadable chain: unavailable, never a refusal
+			chain.state.down = true;
+			const {room: down} = createRoom(h, `@${DOMAIN}`, env);
+			const waiting = await connect(down);
+			await login(down, waiting, S);
+			expect(waiting.sent.map((m) => JSON.parse(m))).toContainEqual(expect.objectContaining({code: 'unavailable'}));
+			chain.state.down = false;
+
+			S.rotate();
+			const {room: later} = createRoom(h, `@${DOMAIN}`, env);
+			const refused = await connect(later);
+			await login(later, refused, S);
+			const frames = refused.sent.map((m) => JSON.parse(m));
+			expect(frames).toContainEqual(expect.objectContaining({code: 'forbidden'}));
+			expect(frames.find((m) => 'joined' in m)).toBeUndefined();
+		} finally {
+			await chain.close();
+		}
 	});
 });
 
