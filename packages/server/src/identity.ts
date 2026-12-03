@@ -49,6 +49,9 @@ export type OwnershipProof = {
 	ownershipSignature: String0x;
 };
 
+/** how long one identity-chain RPC call may take before it fails (then `unavailable`) */
+export const RPC_TIMEOUT_MS = 10_000;
+
 const ENV_KEYS = [
 	'IDENTITY_CHAINS',
 	'IDENTITY_POLICY',
@@ -185,6 +188,8 @@ function createIdentity(env: Env): Identity {
 			jsonRpcChainReader({
 				url: config.url,
 				chainId: config.chainId,
+				// a hung RPC is `unavailable` (503) after this long, not a request held for minutes
+				fetch: (url, init) => fetch(url, {...init, signal: AbortSignal.timeout(RPC_TIMEOUT_MS)}),
 				onError: (error) => console.error(`identity chain of ${origin}: ${error.message}`),
 			}),
 		);

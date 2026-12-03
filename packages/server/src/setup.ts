@@ -184,9 +184,10 @@ export async function refuseReplay(c: Context): Promise<void> {
 	}
 	const accepted = await c.get('config').stores.keys.acceptRequestSignature(
 		requestSignature.signature,
-		// kept twice the window: a request accepted at its window's edge may then wait on the
-		// identity chain (ADR-0007) past it, and its replay must still find it here
-		requestSignature.timestamp + 2 * DEFAULT_MAX_REQUEST_AGE_MS,
+		// kept twice the window, and at least a window from now: a request accepted at its
+		// window's edge may then wait on the identity chain (ADR-0007) past it, and its replay,
+		// which may have waited as long, must still find it here
+		Math.max(requestSignature.timestamp + 2 * DEFAULT_MAX_REQUEST_AGE_MS, Date.now() + DEFAULT_MAX_REQUEST_AGE_MS),
 		Date.now(),
 	);
 	if (!accepted) {
