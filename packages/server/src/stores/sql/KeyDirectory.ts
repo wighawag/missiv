@@ -28,6 +28,7 @@ type KeySetRow = {
 	ownershipSignature: String0x;
 	appOrigin: string;
 	registered: number;
+	verifiedAtBlock: number | null;
 };
 
 type DomainUserRow = KeySetRow & {
@@ -41,6 +42,13 @@ function keySetOf(row: {signingKey: PublicKey; encryptionKey: PublicKey}): Publi
 	return {signing: {publicKey: row.signingKey}, encryption: {publicKey: row.encryptionKey}};
 }
 
+/** `verifiedAtBlock` when there is one: absent (not null) for a proof checked by `ecrecover` */
+function verifiedAtBlockOf(row: {verifiedAtBlock: number | null}): {verifiedAtBlock?: number} {
+	return row.verifiedAtBlock === null || row.verifiedAtBlock === undefined
+		? {}
+		: {verifiedAtBlock: Number(row.verifiedAtBlock)};
+}
+
 function formatKeySet(row: KeySetRow): RegisteredKeySet {
 	return {
 		user: row.user,
@@ -50,6 +58,7 @@ function formatKeySet(row: KeySetRow): RegisteredKeySet {
 		ownershipSignature: row.ownershipSignature,
 		appOrigin: row.appOrigin,
 		registered: row.registered,
+		...verifiedAtBlockOf(row),
 	};
 }
 
@@ -61,6 +70,7 @@ function formatDomainUser(row: DomainUserRow): DomainUser {
 		keySet: keySetOf(row),
 		ownershipSignature: row.ownershipSignature,
 		appOrigin: row.appOrigin,
+		...verifiedAtBlockOf(row),
 		name: row.name,
 		description: row.description,
 		added: row.added,
@@ -72,7 +82,8 @@ function formatDomainUser(row: DomainUserRow): DomainUser {
 const DOMAIN_USERS_SELECT = `
 	SELECT d.user AS user, d.domain AS domain, d.keyRef AS keyRef, d.name AS name, d.description AS description,
 		d.added AS added, d.lastPresence AS lastPresence, k.signingKey AS signingKey, k.encryptionKey AS encryptionKey,
-		k.ownershipSignature AS ownershipSignature, k.appOrigin AS appOrigin, k.registered AS registered
+		k.ownershipSignature AS ownershipSignature, k.appOrigin AS appOrigin, k.registered AS registered,
+		k.verifiedAtBlock AS verifiedAtBlock
 	FROM DomainUsers d
 	JOIN KeySets k ON k.domain = d.domain AND k.keyRef = d.keyRef AND k.user = d.user`;
 
@@ -92,6 +103,7 @@ export class SQLKeyDirectory implements KeyDirectory {
 		keyRef: String0x,
 		timestampMS: number,
 		action: ActionRegisterDomainUser,
+		verifiedAtBlock?: number,
 	): Promise<void> {
 		const signingKey = action.keySet.signing.publicKey;
 		const encryptionKey = action.keySet.encryption.publicKey;
@@ -106,11 +118,14 @@ export class SQLKeyDirectory implements KeyDirectory {
 			await this.db.batch([
 				this.db
 					.prepare(
-						`INSERT INTO KeySets (domain, keyRef, user, signingKey, encryptionKey, ownershipSignature, appOrigin, registered)
-						VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+						// the proof registered again replaces the stored one, and with it what
+						// was verified of it: its block, or none for a proof ecrecover checked
+						`INSERT INTO KeySets (domain, keyRef, user, signingKey, encryptionKey, ownershipSignature, appOrigin, registered, verifiedAtBlock)
+						VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 						ON CONFLICT (domain, keyRef) DO UPDATE SET
 							ownershipSignature = excluded.ownershipSignature,
-							appOrigin = excluded.appOrigin
+							appOrigin = excluded.appOrigin,
+							verifiedAtBlock = excluded.verifiedAtBlock
 						WHERE KeySets.user = excluded.user`,
 					)
 					.bind(
@@ -122,6 +137,7 @@ export class SQLKeyDirectory implements KeyDirectory {
 						action.ownershipSignature,
 						action.appOrigin,
 						timestampMS,
+						verifiedAtBlock ?? null,
 					),
 				this.db
 					.prepare(
@@ -141,6 +157,17 @@ export class SQLKeyDirectory implements KeyDirectory {
 			}
 			throw err;
 		}
+	}
+
+	/** The account's code accepted the key set's proof at `block`: kept if later than the one recorded. */
+	async recordVerification(domain: string, address: Address, keyRef: String0x, block: number): Promise<void> {
+		await this.db
+			.prepare(
+				`UPDATE KeySets SET verifiedAtBlock = ?1
+				WHERE domain = ?2 AND keyRef = ?3 AND user = ?4 AND (verifiedAtBlock IS NULL OR verifiedAtBlock < ?1)`,
+			)
+			.bind(block, domain, keyRef, address)
+			.all();
 	}
 
 	/**

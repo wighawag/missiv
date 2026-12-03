@@ -1,7 +1,12 @@
 import { API, type FetchFunction } from '$lib/API.js';
 import type { DomainUser, KeySet } from '@missiv/common';
 import type { Readable } from 'svelte/store';
-import { publicKeySetOf, sameKeySet, verifyDomainUser } from '$lib/messages.js';
+import {
+	publicKeySetOf,
+	sameKeySet,
+	verifyDomainUser,
+	type IdentityOptions
+} from '$lib/messages.js';
 import {
 	activeStore,
 	toStoreError,
@@ -81,9 +86,17 @@ export function createMissivRegistration(params: {
 	account: Readable<Account>;
 	/** the fetch the API calls go through (the in-process server in tests) */
 	fetch?: FetchFunction;
+	/**
+	 * the app's identity chain (ADR-0007), on which every ownership proof is
+	 * checked, the stores opened with this registration included: what lets a
+	 * contract account (a Safe, a post-quantum account) be verified. The app's
+	 * choice, never the server's; without it, wallet (EOA) accounts only
+	 */
+	identity?: IdentityOptions;
 }) {
 	const api = new API(params.endpoint, params.fetch ? { fetch: params.fetch } : undefined);
 	const domain = params.domain;
+	const identity = params.identity;
 	const appOrigin =
 		params.appOrigin ?? (typeof window !== 'undefined' ? window.location.origin : undefined);
 
@@ -101,7 +114,7 @@ export function createMissivRegistration(params: {
 		if (
 			user &&
 			sameKeySet(user.keySet, keySet) &&
-			(await verifyDomainUser(user, { address, domain }))
+			(await verifyDomainUser(user, { address, domain }, identity))
 		) {
 			return { step: 'Registered', domain, address, keySet, user, editing: false };
 		}
@@ -241,6 +254,8 @@ export function createMissivRegistration(params: {
 		get appOrigin() {
 			return requireAppOrigin();
 		},
+		/** the app's identity chain, as given (`createMissivRegistration`'s `identity`) */
+		identity,
 		register,
 		edit,
 		getRegisteredUser

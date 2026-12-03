@@ -52,6 +52,7 @@ export function cachedKeyDirectory(
 
 	const userKey = (domain: string, address: Address) => `user:${domain}:${address.toLowerCase()}`;
 	const signingKey = (key: PublicKey) => `signing:${key.toLowerCase()}`;
+	const keySetKey = (domain: string, keyRef: String0x) => `keySet:${domain}:${keyRef.toLowerCase()}`;
 
 	/** forget what this cache holds of (domain, address): its current key set and that set's signing key */
 	function forget(domain: string, address: Address) {
@@ -64,9 +65,15 @@ export function cachedKeyDirectory(
 	}
 
 	return {
-		async register(address, keyRef, timestampMS, action) {
-			await keys.register(address, keyRef, timestampMS, action);
+		async register(address, keyRef, timestampMS, action, verifiedAtBlock) {
+			await keys.register(address, keyRef, timestampMS, action, verifiedAtBlock);
 			forget(action.domain, address);
+			cache.delete(keySetKey(action.domain, keyRef));
+		},
+		async recordVerification(domain, address, keyRef, block) {
+			await keys.recordVerification(domain, address, keyRef, block);
+			forget(domain, address);
+			cache.delete(keySetKey(domain, keyRef));
 		},
 		async editUser(address, timestampMS, action) {
 			await keys.editUser(address, timestampMS, action);
@@ -88,7 +95,7 @@ export function cachedKeyDirectory(
 		},
 		getKeySet(domain, keyRef: String0x) {
 			return cached<ResponseGetKeySet>(
-				`keySet:${domain}:${keyRef.toLowerCase()}`,
+				keySetKey(domain, keyRef),
 				(r) => !!r.keySet,
 				() => keys.getKeySet(domain, keyRef),
 			);

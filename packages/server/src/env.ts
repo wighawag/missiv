@@ -51,6 +51,36 @@ export type Env = {
 	 * instances behind one load balancer, which have no bus between their sockets
 	 */
 	INBOX_TRANSPORTS?: string;
-	/** the JSON-RPC endpoint of a chain, for contract-gated rooms */
+	/**
+	 * the identity chain of each app domain (ADR-0007), where an ownership proof
+	 * whose account is a contract (a Safe, a post-quantum account) is checked by
+	 * ERC-1271: `<domain>=<chainId>@<rpcUrl>` entries, comma or newline separated,
+	 * at most one per domain, the domain as its app origin is written
+	 * (`game.example`, `https://game.example`, `localhost:5173`); `<domain>=<chainId>`
+	 * takes the RPC from `CHAIN_<chainId>`. The chain id is checked against the
+	 * RPC (`eth_chainId`). A domain not listed accepts wallet (EOA) proofs only, as
+	 * before; for a listed one, an RPC failure answers 503 `unavailable`
+	 */
+	IDENTITY_CHAINS?: string;
+	/** `ecdsa-accepted` (default), or `ecdsa-rejected` once the protocol deactivates ECDSA: then only accounts with code prove themselves */
+	IDENTITY_POLICY?: string;
+	/** the gas limit of each ERC-1271 check's `eth_call` (default 30,000,000: post-quantum verifiers are expensive); the RPC must allow it */
+	IDENTITY_CALL_GAS?: string;
+	/**
+	 * SECURITY PARAMETER: how long a contract account's accepted ownership proof is
+	 * reused (default 600 s). It is the off-chain revocation latency of contract
+	 * accounts: after a Safe removes the owner who signed, that key set keeps
+	 * opening sessions for up to this long (plus a session's hour)
+	 */
+	IDENTITY_PROOF_TTL_SECONDS?: string;
+	/**
+	 * SECURITY PARAMETER: how long whether an address has code is reused (default
+	 * 300 s): how late an account's move to code (a 7702 delegation) is noticed,
+	 * during which its old wallet key is still accepted
+	 */
+	IDENTITY_CODE_TTL_SECONDS?: string;
+	/** how long a refused proof is reused (default 5 s), short so a newly approved account is not locked out */
+	IDENTITY_REFUSAL_TTL_SECONDS?: string;
+	/** the JSON-RPC endpoint of a chain, for contract-gated rooms (and for an identity chain named without its RPC) */
 	[chainId: `CHAIN_${string}`]: string | undefined;
 };

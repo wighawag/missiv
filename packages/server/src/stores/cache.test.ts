@@ -32,6 +32,7 @@ function directory() {
 			current = domainUserOf(current ? NEW_SIGNING : SIGNING);
 		},
 		async editUser() {},
+		async recordVerification() {},
 		async getDomainUser() {
 			reads.domainUser++;
 			return {domainUser: current};

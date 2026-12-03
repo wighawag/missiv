@@ -214,7 +214,11 @@ export function openOneConversation(params: {
 				if (!domainUser) {
 					return;
 				}
-				const verified = await verifyDomainUser(domainUser, { address: otherUser.address, domain });
+				const verified = await verifyDomainUser(
+					domainUser,
+					{ address: otherUser.address, domain },
+					params.registration.identity
+				);
 				ctx.update((state) => ({
 					...state,
 					otherUser: verified
@@ -296,7 +300,7 @@ export function openOneConversation(params: {
 						message.domain === domain &&
 						message.namespace === namespace &&
 						message.conversationID === conversationID
-							? openMessage(message, reader, api)
+							? openMessage(message, reader, api, params.registration.identity)
 							: Promise.resolve(notThisConversation(message))
 					)
 				).then((results) => {

@@ -23,6 +23,24 @@ export const String0xSchema = z.custom<String0x>(
 	(v) => typeof v === 'string' && v.length <= 1024 && /^0x[a-f0-9]+$/.test(v),
 	{message: 'expected lowercase 0x-prefixed hex'},
 );
+/**
+ * The longest ownership signature accepted, in bytes: what one `eth_call` can
+ * carry to the account's ERC-1271 check (EIP-3860's 49,152-byte init code,
+ * delegated-identity's `MAX_INIT_CODE_SIZE`). An ownership signature is opaque
+ * bytes of any length below it: 65 for a wallet, more for a Safe's owners, a
+ * post-quantum signature or an ERC-6492 wrapper; a longer one would be refused
+ * `malformed` by the check anyway.
+ */
+export const MAX_OWNERSHIP_SIGNATURE_BYTES = 49_152;
+/** An ownership signature: lowercase 0x-prefixed hex, opaque bytes up to `MAX_OWNERSHIP_SIGNATURE_BYTES`. */
+export const OwnershipSignatureSchema = z.custom<String0x>(
+	(v) =>
+		typeof v === 'string' &&
+		v.length <= 2 + 2 * MAX_OWNERSHIP_SIGNATURE_BYTES &&
+		v.length % 2 === 0 &&
+		/^0x[a-f0-9]+$/.test(v),
+	{message: 'expected an ownership signature as lowercase 0x-prefixed hex, whole bytes'},
+);
 export const AddressSchema = String0xSchema;
 export const PublicKeySchema = String0xSchema;
 
@@ -43,6 +61,12 @@ export const ERROR_STATUS = {
 	conflict: 409,
 	/** a messageID whose time is outside the window around the server's clock (`MESSAGE_ID_WINDOW_MS`) */
 	stale: 400,
+	/**
+	 * the server could not check what the request needs checked, for now: the
+	 * identity chain's RPC failed (or is misconfigured) while checking a
+	 * contract account's ownership proof. Never a refusal: retry later
+	 */
+	unavailable: 503,
 	/** a send beyond the account's budget, or a session or registration beyond the IP's (`RateLimitedDetails`) */
 	rate_limited: 429,
 	internal: 500,
@@ -92,7 +116,7 @@ export const ActionRegisterDomainUserSchema = z.object({
 	appOrigin: z.string().min(1).max(300),
 	address: AddressSchema,
 	keySet: PublicKeySetSchema,
-	ownershipSignature: String0xSchema,
+	ownershipSignature: OwnershipSignatureSchema,
 	...ProfileFields,
 });
 export type ActionRegisterDomainUser = z.infer<typeof ActionRegisterDomainUserSchema>;
@@ -122,6 +146,14 @@ export type RegisteredKeySet = {
 	appOrigin: string;
 	/** when it was first registered */
 	registered: number;
+	/**
+	 * the latest block of the app's identity chain at which the server found
+	 * the ownership proof accepted by the account's code (ERC-1271), when it is
+	 * a contract account checked on a chain: a reader whose check fails now asks
+	 * the chain whether it was accepted then ("authorized at block B, revoked
+	 * since"). Absent for a proof checked by `ecrecover`.
+	 */
+	verifiedAtBlock?: number;
 };
 
 /** A wallet in a domain: its current key set with the ownership proof, and its profile there. */
@@ -135,6 +167,8 @@ export type DomainUser = {
 	ownershipSignature: String0x;
 	/** the app origin the wallet signed for, whose host is `domain` */
 	appOrigin: string;
+	/** as `RegisteredKeySet`'s: the latest block the account's code was found to accept the proof at */
+	verifiedAtBlock?: number;
 	name: string | null;
 	description: string | null;
 	added: number;

@@ -6,7 +6,8 @@ import {
 	ActionRegisterDomainUserSchema,
 	RouteOptions,
 } from '../../types.js';
-import {keySetRef, recoverAccount} from 'delegated-identity';
+import {keySetRef} from 'delegated-identity';
+import {checkOwnership, identityFromEnv} from '../../identity.js';
 import {isOriginOfDomain} from '@missiv/common';
 import {refuseReplay, requireAccount, requireSigner, setup} from '../../setup.js';
 import {Env} from '../../env.js';
@@ -20,10 +21,13 @@ export function getUserAPI<CustomEnv extends Env>(options: RouteOptions<CustomEn
 		.use(setup({serverOptions: options}))
 		/**
 		 * Register a key set: the request signed by its Ed25519 signing key, its
-		 * ownership proof recovering the account for it and the app origin
-		 * (delegated-identity's `recoverAccount`), the app origin one of the
-		 * domain, and no replay of an accepted registration within its window (a
-		 * replayed older one would make a replaced key set current again).
+		 * ownership proof the claimed account's for it and the app origin
+		 * (delegated-identity's `verifyAccount`, on the app origin's identity chain
+		 * when one is configured, ADR-0007: a contract account's code decides; with
+		 * none, `ecrecover`), the app origin one of the domain, and no replay of an
+		 * accepted registration within its window (a replayed older one would make a
+		 * replaced key set current again). A chain that cannot be read answers 503
+		 * `unavailable`, never a refusal.
 		 */
 		.post('/register', validateJSON(ActionRegisterDomainUserSchema), async (c) => {
 			const action = c.req.valid('json');
@@ -35,26 +39,20 @@ export function getUserAPI<CustomEnv extends Env>(options: RouteOptions<CustomEn
 				throw new MissivError('forbidden', `the request is not signed by the signing key of the key set`);
 			}
 
-			let address: string;
-			try {
-				address = await recoverAccount({
+			const {block} = await checkOwnership(
+				identityFromEnv(c.get('config').env),
+				{
+					address: action.address,
 					appOrigin: action.appOrigin,
 					keySet: action.keySet,
 					ownershipSignature: action.ownershipSignature,
-				});
-			} catch {
-				throw new MissivError('invalid_request', 'malformed ownership signature');
-			}
-			if (address !== action.address) {
-				throw new MissivError(
-					'forbidden',
-					`the ownership signature does not recover ${action.address} for this key set and ${action.appOrigin}`,
-				);
-			}
+				},
+				`the ownership signature is not ${action.address}'s for this key set and ${action.appOrigin}`,
+			);
 
 			await refuseReplay(c);
 			const keyRef = await keySetRef(action.keySet);
-			await c.get('config').stores.keys.register(action.address, keyRef, Date.now(), action);
+			await c.get('config').stores.keys.register(action.address, keyRef, Date.now(), action, block);
 			return c.json({ok: true, message: 'Registered'} as const, 201);
 		})
 		.post('/editUser', validateJSON(ActionEditDomainUserSchema), async (c) => {
