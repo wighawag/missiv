@@ -340,9 +340,7 @@ describe('the reader of a contract account', () => {
 
 	it('shows a key set the server planted for a contract account under the weaker marker only (the documented exception), and a forged message as unverified', async () => {
 		const S = await chain.createContractUser();
-		const stranger = await createUser();
 		const {message, source, registered} = await planted(S.address, `0x${'22'.repeat(65)}`);
-		void stranger;
 		const opened = await openMessage(message, reader(B), source, clientIdentity());
 		expect(opened).toMatchObject({content: 'planted', senderKeyRevoked: {}});
 		const forged = {...message, content: message.content.slice(0, -4) + 'AAAA'};
