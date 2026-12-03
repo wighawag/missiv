@@ -11,7 +11,7 @@ needsAnswers: true
 ## Open questions
 
 1. **How the reader shows old messages from a contract account whose proof no longer verifies** ("valid now, not valid when signed"). Proposed (lean): a distinct verdict, content shown, marked as sent by a key the account no longer authorizes. Strict alternative: the same distinct marker, content hidden. Asked of the human (inbox item `h_H4i3t-Fq`, 2026-12-03). See "The reader" below.
-2. **delegated-identity's final API** (being built by session `pq/delegated-identity`): the exact `verifyAccount` result type, whether a refusal says the account had code (asked; missiv can wrap `getCode` otherwise), whether it exports a JSON-RPC `ChainReader` (asked; missiv writes one otherwise), and the release version. Not a human question: answered by that release.
+2. **delegated-identity's final API** (being built by session `pq/delegated-identity`): the exact `verifyAccount` result type, whether a refusal says the account had code (asked; missiv can wrap `getCode` otherwise), the shape of `jsonRpcChainReader`, `createVerificationCache` and the `IDENTITY_CHAINS` parser it ships, and the release version. Not a human question: answered by that release.
 
 <!-- /open-questions -->
 
@@ -45,14 +45,16 @@ Every ownership-proof check in missiv calls delegated-identity's `verifyAccount(
 
 ### Configuration (server)
 
-- `IDENTITY_CHAINS`: `<domain>=<chainId>,...` (the shape of `PUSH_TOKENS`). The chain's RPC is the existing `CHAIN_<chainId>` variable that contract-gated rooms already read, so one chain is configured once. A domain not listed has no identity chain: today's behaviour. A listed domain whose `CHAIN_<chainId>` is missing is a configuration error answered `unavailable` (503) and logged, never a silent fall back to EOA-only.
-- `IDENTITY_CALL_GAS`: the gas limit passed on every ERC-1271 / 6492 `eth_call`, default 30,000,000 (post-quantum verifiers such as ETHFALCON / ETHDILITHIUM cost millions; RPC providers cap `eth_call` gas, so the operator's RPC must allow it).
-- `IDENTITY_PROOF_TTL_SECONDS` (default 300): how long a positive verification of a contract account is reused, per (chain, address, keyRef). **This is the off-chain revocation latency** and is documented as such. `getCode` is cached per (chain, address) for at most the same period (default 60 s; a 7702 account can change code at any time). Negative results are cached 5 s at most; `unavailable` never.
-- The policy (`ecdsa-accepted` / `ecdsa-rejected`) stays at delegated-identity's default (`ecdsa-accepted`); a per-domain switch is out of scope until the protocol deactivates ECDSA.
+Aligned with the conventions pq/orchestrator set for missiv, push-notification-server and the trigger service (2026-12-03), so the three behave the same:
+
+- `IDENTITY_CHAINS`: a list of `<domain>=<chainId>@<rpcUrl>`, at most one per domain, no global default (the shared format, parsed by delegated-identity). missiv's adaptation: `<domain>=<chainId>` without `@<rpcUrl>` takes the RPC from the existing `CHAIN_<chainId>` variable that contract-gated rooms already read, so one chain is configured once. The chainId is mandatory and pinned: checked once with `eth_chainId`; a mismatch, or a listed domain with no RPC, makes every contract-account check of that domain `unavailable` (503) and is logged loudly, never a silent fall back to EOA-only. A domain not listed has no identity chain: today's behaviour (EOA only; a contract account is `not-authorized`).
+- `IDENTITY_CALL_GAS`: the gas limit passed on every `eth_call`, default 30,000,000 (post-quantum verifiers such as ETHFALCON / ETHDILITHIUM cost millions; RPC providers cap `eth_call` gas, so the operator's RPC must allow it).
+- TTLs, each configurable by env and documented as security parameters: `getCode` 5 min; a positive verification per (chain, address, keyRef) 10 min, **the off-chain revocation latency for contract accounts**; a negative 5 s; `unavailable` never cached. A bounded in-memory cache per process / isolate (delegated-identity's `createVerificationCache`).
+- `IDENTITY_POLICY`: global, `ecdsa-accepted` by default (`ecdsa-rejected` once the protocol deactivates ECDSA).
 
 ### ChainReader
 
-Over plain JSON-RPC fetch (`eth_getCode`, `eth_call` at `latest` with the explicit gas), as `Room`'s room authorization already does. Prefer delegated-identity's if it exports one (asked); otherwise one small module in `@missiv/server` and one in `@missiv/client` (or `@missiv/common`, shared). An RPC error, a non-2xx response or a JSON-RPC error throws, which `verifyAccount` turns into `unavailable` (to confirm against the release).
+delegated-identity's `jsonRpcChainReader` (plain JSON-RPC fetch, the explicit gas), never one written in missiv; missiv only wires its env to it, as it does for the cache and the `IDENTITY_CHAINS` parsing. An RPC failure yields `unavailable` (to confirm against the release).
 
 ### Server
 
@@ -86,7 +88,7 @@ Over plain JSON-RPC fetch (`eth_getCode`, `eth_call` at `latest` with the explic
 
 ## Out of Scope
 
-- The `ecdsa-rejected` policy switch per domain (one env var when the protocol deactivates ECDSA).
+- A per-domain policy (the policy is global, `IDENTITY_POLICY`).
 - The server attesting "verified at block B" (possible enhancement of the reader).
 - Publishing the identity chain from the app (well-known file) instead of configuring it per service: the plan's open question; config is what missiv does for everything else.
 - push-notification-server, the trigger service and jolly-roger's configuration: their own sessions.
