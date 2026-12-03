@@ -1,5 +1,15 @@
 # @missiv/bun
 
+## 0.5.3
+
+### Patch Changes
+
+- Updated dependencies [bbe6fb9]
+- Updated dependencies [d45bb03]
+- Updated dependencies [171b3ab]
+  - @missiv/common@0.9.0
+  - @missiv/server@0.9.0
+
 ## 0.5.2
 
 ### Patch Changes
