@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file
 import 'named-logs-context';
 import {createBunServer} from './server.js';
 import fs from 'node:fs';

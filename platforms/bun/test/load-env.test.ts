@@ -49,9 +49,25 @@ describe('the CLI environment', () => {
 		expect(process.env.MISSIV_TEST_URL).toBe('http://127.0.0.1:9999');
 	});
 
+	it('lets a .env value win over the package .env.default', () => {
+		fs.appendFileSync(path.join(folder, '.env'), 'DB=file:from-dot-env.db\n');
+		loadCliEnv();
+		expect(process.env.DB).toBe('file:from-dot-env.db');
+	});
+
 	it('reads .env above the package .env.default', () => {
 		loadCliEnv();
 		expect(process.env.SESSION_SECRET_TEST).toBe('from-dot-env');
 		expect(process.env.DB).toBe(':memory:');
+	});
+});
+
+describe('the missiv-bun bin', () => {
+	// Bun loads a working directory's .env itself before any code runs, expanding ${VAR}
+	// without the files LDENV_EXTRA_FILES names, and ldenv then keeps those values: the bin
+	// turns Bun's loading off so ldenv is its one loader.
+	it('runs bun with --no-env-file', () => {
+		const firstLine = fs.readFileSync(path.join(import.meta.dirname, '../src/cli.ts'), 'utf-8').split('\n')[0];
+		expect(firstLine).toBe('#!/usr/bin/env -S bun --no-env-file');
 	});
 });

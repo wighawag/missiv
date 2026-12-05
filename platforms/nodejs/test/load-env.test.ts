@@ -49,6 +49,12 @@ describe('the CLI environment', () => {
 		expect(process.env.MISSIV_TEST_URL).toBe('http://127.0.0.1:9999');
 	});
 
+	it('lets a .env value win over the package .env.default', () => {
+		fs.appendFileSync(path.join(folder, '.env'), 'DB=file:from-dot-env.db\n');
+		loadCliEnv();
+		expect(process.env.DB).toBe('file:from-dot-env.db');
+	});
+
 	it('reads .env above the package .env.default', () => {
 		loadCliEnv();
 		expect(process.env.SESSION_SECRET_TEST).toBe('from-dot-env');
