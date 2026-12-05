@@ -25,7 +25,7 @@
   "dependencies": {
     "commander": "^13.1.0",
     "hono": "^4.7.5",
-    "ldenv": "^0.3.12",
+    "ldenv": "^0.10.1",
     "@missiv/common": "workspace:^",
     "@missiv/server": "workspace:^",
     "named-logs-context": "^0.1.1",

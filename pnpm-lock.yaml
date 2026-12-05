@@ -210,8 +210,8 @@ importers:
         specifier: ^4.7.5
         version: 4.7.5
       ldenv:
-        specifier: ^0.3.12
-        version: 0.3.12
+        specifier: ^0.10.1
+        version: 0.10.1
       named-logs-context:
         specifier: ^0.1.1
         version: 0.1.1
@@ -305,8 +305,8 @@ importers:
         specifier: ^4.7.5
         version: 4.7.5
       ldenv:
-        specifier: ^0.3.12
-        version: 0.3.12
+        specifier: ^0.10.1
+        version: 0.10.1
       named-logs-context:
         specifier: ^0.1.1
         version: 0.1.1
@@ -1191,6 +1191,31 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.9':
     resolution: {integrity: sha512-3Belt6tdc8bPgAtbcmdtNJlirVoTmEb5e2gC94PnkwEW9jI6CAHUeoG85tjWP5WquqfavoMtMwiG4P926ZKKuQ==}
+
+  '@ldenv/darwin-arm64@0.10.1':
+    resolution: {integrity: sha512-MjJ2CuA2SzNosmbWl/lRDTY93H0MeTLyk5BCeEK6ZhQjHdoCH6l6x81GUQxMWUf352DwC+wvO0RdK5V6t3h4eA==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@ldenv/darwin-x64@0.10.1':
+    resolution: {integrity: sha512-vEXKxGDS+WCmxJbl31uIXhM9J4VvVQ7bp3viNVJzZJ4xkOJXrl5y6fkMYsoDoGxmaFx3bwHwFgBuFjOAy2GQaw==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@ldenv/linux-arm64@0.10.1':
+    resolution: {integrity: sha512-1k4wQF8p3DcnEdjtqzIEh3kb1aLt+8mn7SAxEHyQkjyWI3K6Kk6QIPEpjmJmwAj3cEG3HMp439vMdPbKJtsdrg==}
+    cpu: [arm64]
+    os: [linux]
+
+  '@ldenv/linux-x64@0.10.1':
+    resolution: {integrity: sha512-0A/8/+CW2wzARefgMdE5cT2pgOJsE0aMY/74WhZ5Z+Wwm1y2t4xp4a45kf6uGX/QWxLLK60ok4O1/g6wBXZaZQ==}
+    cpu: [x64]
+    os: [linux]
+
+  '@ldenv/windows-x64@0.10.1':
+    resolution: {integrity: sha512-OYYQgOI7EoHjUfN7x/jjXwxtbLveohQiUiwLiUi/aVZbQRPW74UtR/BTm1kG+hKyDoNl7/tgDAQzPD+PrxrFDw==}
+    cpu: [x64]
+    os: [win32]
 
   '@libsql/client@0.15.0':
     resolution: {integrity: sha512-AkJg9mxnAVCtHAVndZ8YwxqG43nSYVNZHAEX55MZ0R06rBcCoYLwjAr8grxC02/tNZpf4KMJj+BVPqNnQOD8ZQ==}
@@ -2196,6 +2221,11 @@ packages:
   kleur@4.1.5:
     resolution: {integrity: sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==}
     engines: {node: '>=6'}
+
+  ldenv@0.10.1:
+    resolution: {integrity: sha512-LN5hcUh2PG4/1tb4edkifq0Rh6ghwMQtvq2MYdwYcnIaJOCEcriAKL1qNODliT7AaHFV9modKfSBEU/Vf6oxSw==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   ldenv@0.3.12:
     resolution: {integrity: sha512-wtHLTD8LmDcPbZdzKqBskb1ea7/hs4uaNDIgVORTASX4qvso3mnUPz9jY9XAScIHbdOwsaD98l4cMZw7v1oxCQ==}
@@ -3595,6 +3625,21 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.0
 
+  '@ldenv/darwin-arm64@0.10.1':
+    optional: true
+
+  '@ldenv/darwin-x64@0.10.1':
+    optional: true
+
+  '@ldenv/linux-arm64@0.10.1':
+    optional: true
+
+  '@ldenv/linux-x64@0.10.1':
+    optional: true
+
+  '@ldenv/windows-x64@0.10.1':
+    optional: true
+
   '@libsql/client@0.15.0':
     dependencies:
       '@libsql/core': 0.15.0
@@ -4577,6 +4622,14 @@ snapshots:
   kleur@3.0.3: {}
 
   kleur@4.1.5: {}
+
+  ldenv@0.10.1:
+    optionalDependencies:
+      '@ldenv/darwin-arm64': 0.10.1
+      '@ldenv/darwin-x64': 0.10.1
+      '@ldenv/linux-arm64': 0.10.1
+      '@ldenv/linux-x64': 0.10.1
+      '@ldenv/windows-x64': 0.10.1
 
   ldenv@0.3.12:
     dependencies:

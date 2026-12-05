@@ -9,7 +9,13 @@ import {BunEnv} from './env.js';
 
 const __dirname = import.meta.dirname;
 
-loadCliEnv();
+try {
+	loadCliEnv();
+} catch (err) {
+	// an env file ldenv refuses: its message names the file and the line
+	console.error(`missiv-bun: ${(err as Error).message}`);
+	process.exit(1);
+}
 
 async function main() {
 	const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf-8'));
