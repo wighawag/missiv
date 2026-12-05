@@ -4,14 +4,12 @@ import {createBunServer} from './server.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {Command} from 'commander';
-import {loadEnv} from 'ldenv';
+import {loadCliEnv} from './load-env.js';
 import {BunEnv} from './env.js';
 
 const __dirname = import.meta.dirname;
 
-loadEnv({
-	defaultEnvFile: path.join(__dirname, '../.env.default'),
-});
+loadCliEnv();
 
 async function main() {
 	const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '../package.json'), 'utf-8'));
