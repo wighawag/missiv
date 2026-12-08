@@ -7,10 +7,16 @@ compatibility_flags = [ "nodejs_compat" ] # for node:async_hooks
 [observability.logs]
 enabled = true
 
+# applied by every deploy, which replaces the variables set in the dashboard
+# (README "3. Variables"; every variable in packages/server/src/env.ts)
+[vars]
+SERVER_ORIGIN = "https://missiv.etherplay.io"
+PUSH_SERVER_URL = "https://push.etherplay.io"
+
 [[d1_databases]]
 binding = "DB" # i.e. available in your Worker on env.DB
 database_name = "missiv-db"
-database_id = "1c8f2d0f-7cef-47a0-bc2e-cdb63d5a266b"
+database_id = "91b95ffe-3bc0-4e54-8622-5843c71cf61c"
 # the schema: @missiv/server's migration files, applied by `wrangler d1 migrations apply missiv-db`.
 # On Cloudflare only the KeyDirectory's tables (KeySets, DomainUsers, RequestSignatures) are used:
 # conversations and inboxes are Durable Objects, and the shared files' Messages, Inbox and Blocks stay empty

@@ -9,7 +9,7 @@ pnpm dev
 
 ```
 pnpm test     # on the Workers runtime (@cloudflare/vitest-pool-workers): the store contract, alarms, blocks, sockets
-pnpm deploy
+pnpm run deploy   # not `pnpm deploy`, which is pnpm's own command
 ```
 
 ## Deploying
@@ -31,14 +31,14 @@ Put the printed `database_id` in `wrangler.toml` (`[[d1_databases]]`), then appl
 pnpm migrate:remote                     # wrangler d1 migrations apply missiv-db --remote
 ```
 
-Later releases only need `pnpm migrate:remote` before `pnpm deploy`.
+Later releases only need `pnpm migrate:remote` before `pnpm run deploy`.
 
 ### 2. Secrets
 
 Set once (each command prompts for the value; it is stored encrypted and survives deploys):
 
 ```sh
-openssl rand -hex 32 | pnpm wrangler secret put SESSION_SECRET   # required: every authenticated route is refused without it
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))" | pnpm wrangler secret put SESSION_SECRET   # required: every authenticated route is refused without it
 pnpm wrangler secret put ADMIN_TOKEN                             # optional: the bearer token of /api/admin (db-reset); unset, admin is refused
 pnpm wrangler secret put PUSH_TOKENS                             # optional: `<domain>=<token>,...`, the tokens push-notification-server issued
 ```
@@ -47,7 +47,7 @@ To rotate `SESSION_SECRET`: put the current value as `SESSION_SECRET_PREVIOUS`, 
 
 ### 3. Variables
 
-Non-secret settings go in `wrangler.toml` under `[vars]`, which `pnpm deploy` applies (it also replaces variables set in the dashboard, so keep them here):
+Non-secret settings go in `wrangler.toml` under `[vars]`, which `pnpm run deploy` applies (it also replaces variables set in the dashboard, so keep them here):
 
 ```toml
 [vars]
@@ -67,7 +67,7 @@ Every variable is described in `packages/server/src/env.ts`.
 ### 4. Deploy
 
 ```sh
-pnpm deploy
+pnpm run deploy
 ```
 
 The first 0.6 deploy also applies the Durable Object migration `v3` (`wrangler.toml`), which creates the SQLite-backed `ServerObjectConversation` and `ServerObjectInbox` classes; rooms and rate limiters keep their objects.
