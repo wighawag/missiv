@@ -31,7 +31,7 @@ Each result line also gives `serverLoad` (node only: the share of the scenario's
 
 - `node` (default): the Node.js platform (`createNodeServer` from `missiv`, on in-memory libSQL, served by `@hono/node-server`), in a worker thread of the harness.
 - `bun`: the Bun platform's CLI (`platforms/bun/src/cli.ts`, on bun:sqlite in memory), a child process on a free port.
-- `url`: any server at `--url`, which the harness neither starts nor stops. For `wrangler dev`: `cd platforms/cf-worker && pnpm init:db && pnpm dev` (port 34003). Rooms do not open there today (observation `cf-worker-room-upgrade-500-on-wrangler-dev`): `room` stops with the join errors.
+- `url`: any server at `--url`, which the harness neither starts nor stops. For `wrangler dev`: `cd platforms/cf-worker && pnpm init:db && pnpm dev` (port 34003). Rooms open there since the room's upgrade left the CORS middleware (observation `cf-worker-room-upgrade-500-on-wrangler-dev`, resolved).
 
 Whatever the harness starts it stops, at the end of the run, on an error, and on Ctrl-C (SIGINT/SIGTERM). Only a SIGKILL of the harness itself can leave a `bun` child behind.
 

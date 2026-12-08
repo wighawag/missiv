@@ -533,8 +533,7 @@ describe('the heartbeat', () => {
 	it("is answered by the Room object's auto-response, which a room socket's ping gets", async () => {
 		const name = `@${DOMAIN}`;
 		const room = cfEnv.ROOMS.get(cfEnv.ROOMS.idFromName(name));
-		// the Room object's own upgrade: through the Worker a room upgrade answers 500
-		// (observation `cf-worker-room-upgrade-500-on-wrangler-dev`)
+		// the Room object's own upgrade, the Worker's routes aside
 		const response = await room.fetch(`https://missiv.test/api/public/room/${name}/ws`, {
 			headers: {Upgrade: 'websocket'},
 		});
@@ -551,6 +550,20 @@ describe('the heartbeat', () => {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
 		expect(texts).toContain(HEARTBEAT_PONG);
+		ws.close(1000, 'done');
+	});
+});
+
+describe('the public room', () => {
+	it('opens a room socket through the Worker, past the CORS middleware', async () => {
+		// what a browser does: the room's upgrade through the Worker's routes (it answered 500,
+		// observation `cf-worker-room-upgrade-500-on-wrangler-dev`, CORS rebuilding the 101)
+		const response = await SELF.fetch(`https://missiv.test/api/public/room/@${DOMAIN}/ws`, {
+			headers: {Upgrade: 'websocket', Origin: 'https://app.example'},
+		});
+		expect(response.status).toBe(101);
+		const ws = response.webSocket!;
+		ws.accept();
 		ws.close(1000, 'done');
 	});
 });

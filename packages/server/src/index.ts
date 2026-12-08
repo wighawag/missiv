@@ -116,6 +116,8 @@ export function createServer<CustomEnv extends Env>(serverOptions: ServerOptions
 	const sessionAPI = getSessionAPI(options);
 
 	// the socket upgrades are mounted ahead of the CORS middleware, which a 101 answer has no use for
+	// (and which rebuilds the answer, a RangeError for a 101 on Cloudflare): the public room's, the inbox's
+	app.route('/api/public', publicChatAPI);
 	if (options.liveInbox) {
 		// the live channel, where this process holds the sockets (ADR-0006 "Live channel")
 		app.route('/api/inbox', getInboxAPI(options, options.liveInbox));
@@ -130,7 +132,6 @@ export function createServer<CustomEnv extends Env>(serverOptions: ServerOptions
 			// the polling transport, on the stores alone (ADR-0006 "Amendment: the inbox version and polling"),
 			// behind CORS like every other request a browser on another origin reads the answer of
 			.route('/api/inbox', getInboxChangesAPI(options))
-			.route('/api/public', publicChatAPI)
 			.route('/api/session', sessionAPI)
 			.route('/api/user', userAPI)
 			.route('/api/private', privateChatAPI)

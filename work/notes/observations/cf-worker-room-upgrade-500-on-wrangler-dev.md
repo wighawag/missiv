@@ -11,3 +11,7 @@ Seen while recording the load baseline (`work/notes/findings/load-baseline-0-5.m
 ## Suggested direction (not yet decided)
 
 Let the room route return the Durable Object's upgrade response untouched (no cors re-wrap on `/room/:name/ws`), then rerun `pnpm load room --target url --url http://127.0.0.1:34003`.
+
+## Resolved (2026-12-08)
+
+Seen on the deployment too (`missiv.etherplay.io`, `wrangler tail`: the same RangeError through `cors2`). The room's route is now mounted ahead of `corsSetup` in `packages/server/src/index.ts`, as the inbox socket was; `platforms/cf-worker/test/durable-objects.test.ts` "the public room" opens a room socket through the Worker (it answered 500 before the fix).
