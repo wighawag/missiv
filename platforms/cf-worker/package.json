@@ -22,7 +22,7 @@
   },
   "scripts": {
     "init:db": "wrangler d1 migrations apply missiv-db --local",
-    "dev": "wrangler dev --port 34003 --var SESSION_SECRET:missiv-dev-only-session-secret",
+    "dev": "wrangler dev --port 34003 --var SESSION_SECRET:missiv-dev-only-session-secret --var SERVER_ORIGIN: --var PUSH_SERVER_URL:",
     "deploy": "wrangler deploy",
     "format:check": "prettier --check .",
     "format": "prettier --write .",

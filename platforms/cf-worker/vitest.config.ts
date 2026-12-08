@@ -17,7 +17,12 @@ export default defineWorkersConfig({
 				main: './src/worker.ts',
 				wrangler: {configPath: './wrangler.toml'},
 				miniflare: {
-					bindings: {SESSION_SECRET: 'test-session-secret'},
+					// wrangler.toml's [vars] name the deployment; unset here, as in `pnpm dev`
+					bindings: {
+						SESSION_SECRET: 'test-session-secret',
+						SERVER_ORIGIN: '',
+						PUSH_SERVER_URL: '',
+					},
 				},
 			},
 		},

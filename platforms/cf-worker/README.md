@@ -35,7 +35,7 @@ Later releases only need `pnpm migrate:remote` before `pnpm run deploy`.
 
 ### 2. Secrets
 
-Set once (each command prompts for the value; it is stored encrypted and survives deploys):
+Set once (each command prompts for the value, or reads it from a pipe; it is stored encrypted and survives deploys):
 
 ```sh
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))" | pnpm wrangler secret put SESSION_SECRET   # required: every authenticated route is refused without it
@@ -43,11 +43,11 @@ pnpm wrangler secret put ADMIN_TOKEN                             # optional: the
 pnpm wrangler secret put PUSH_TOKENS                             # optional: `<domain>=<token>,...`, the tokens push-notification-server issued
 ```
 
-To rotate `SESSION_SECRET`: put the current value as `SESSION_SECRET_PREVIOUS`, then a new `SESSION_SECRET`; delete `SESSION_SECRET_PREVIOUS` an hour later (tokens live an hour).
+Nothing needs to keep `SESSION_SECRET`: it signs session tokens, which live an hour, so a lost one is replaced by a new one and clients open new sessions. To rotate it without that: put the current value (kept, if you generated it yourself) as `SESSION_SECRET_PREVIOUS`, then a new `SESSION_SECRET`; delete `SESSION_SECRET_PREVIOUS` an hour later (tokens live an hour).
 
 ### 3. Variables
 
-Non-secret settings go in `wrangler.toml` under `[vars]`, which `pnpm run deploy` applies (it also replaces variables set in the dashboard, so keep them here):
+Non-secret settings go in `wrangler.toml` under `[vars]`, which `pnpm run deploy` applies (it also replaces variables set in the dashboard, so keep them here). `pnpm dev` and the tests unset `SERVER_ORIGIN` and `PUSH_SERVER_URL`, so a local server takes its origin from the request and pushes nothing:
 
 ```toml
 [vars]
