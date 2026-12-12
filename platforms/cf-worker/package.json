@@ -15,6 +15,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.8.2",
     "@cloudflare/workers-types": "^4.20250319.0",
+    "delegated-identity": "^0.3.3",
     "prettier": "^3.5.3",
     "remote-sql": "^0.0.6",
     "vitest": "~3.0.9",

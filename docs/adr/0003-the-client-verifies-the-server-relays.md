@@ -22,7 +22,7 @@ What is built (missiv 0.4, S3-6, S3-10 and S3-12 of jolly-roger's plan):
 - One key per wallet and domain assumes the key is derived the same on every device: `@etherplay/connect-core`'s `deriveOriginAccount` derives it from a deterministic signature (the hosted account's, or an RFC 6979 wallet's). A wallet that does not sign deterministically (some smart-contract or passkey wallets) derives a key per device; then the newest registration wins and the other devices' messages become unreadable there. A key per device (a device table, each message encrypted once per device) is the way out if that bites.
 - No forward secrecy: one shared key per pair of keys, for every message between them (random 24-byte nonces).
 - The server can still withhold, delay or reorder copies, replay a stored copy as a duplicate, and see metadata (who talks to whom, when, how much); and it knows which domain users are registered.
-- Rooms are unencrypted and relayed (ADR-0002), and a room message carries no signature: the server attributes it to the session that sent it, so a room message is only as authentic as the server.
+- Rooms are unencrypted and relayed (ADR-0002), and a room message carries no signature: the server attributes it to the session that sent it (lifted by ADR-0009: a room message is now signed by its sender and checked by every reader), so a room message is only as authentic as the server.
 
 ## Considered options
 

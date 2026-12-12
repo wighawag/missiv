@@ -64,7 +64,14 @@ export {
 export {answerSync, checkInboxUpgrade, inboxWelcomeFrame, type SyncStores} from './api/inbox/index.js';
 export {inboxTransportsFromEnv, requireInboxTransport, type InboxTransports} from './transports.js';
 export {signSessionToken, verifySessionToken, type SessionClaims} from './session.js';
-export {Room} from './Room.js';
+export {Room, roomConfigFromEnv, type Admission, type RoomConfig, type Session} from './Room.js';
+export {
+	SQLRoomHistory,
+	formatRoomMessage,
+	type RoomHistory,
+	type RoomAppendResult,
+	type RoomMessageRow,
+} from './rooms/history.js';
 export {createInProcessLiveInbox} from './live.js';
 export {RateLimiter} from './RateLimiter.js';
 export {migrate, resetDatabase} from './schema/migrate.js';

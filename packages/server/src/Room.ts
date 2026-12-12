@@ -1,7 +1,41 @@
-import {AbstractServerObject, ServerObject, ServerObjectId, Services} from './types.js';
+// A room (ADR-0001, ADR-0002, ADR-0009): a public (`@<domain>`) or
+// contract-gated (`@<domain>!<authorization>`) chat whose sessions are members
+// (an account as a handle, ADR-0008) logged in on a socket. Each message is
+// signed by its sender and checked here before it is stored and relayed (and
+// again by every reader); the history is kept in SQL behind `RoomHistory`, its
+// newest page sent on joining, older pages on demand; a gated room's admission
+// is checked at login and again while the session lasts. The socket speaks
+// `@missiv/common`'s typed room frames.
+//
+// Decisions recorded here (ADR-0009 gives the shape):
+// - In a gated room a session receives nothing until it is admitted: no roster,
+//   no history, no broadcast (before, broadcasts were queued until login). Its
+//   admission sends it the roster and the newest page.
+// - `history` frames are not charged to the per-IP rate limiter (scrolling back
+//   would trip it at once); each is one indexed read, at most 100 messages.
+// - The contract's verdict is tri-state: a result that is not the expected one,
+//   or a reverted call, refuses; an RPC that cannot be reached, or a chain not
+//   configured, is unavailable (refused at login, kept at a re-check, logged).
+// - A session demoted by a re-check is logged out (told `forbidden`, its own
+//   `quit` sent to it, then to the others): to come back it logs in again,
+//   which checks the contract again.
+// - A logout in a gated room ends the session's reading too.
+import {AbstractServerObject, ServerObject, ServerObjectId} from './types.js';
 import {SQLKeyDirectory} from './stores/sql/KeyDirectory.js';
 import {RateLimiterClient} from './RateLimiter.js';
-import {ClientMessageType, HEARTBEAT_PING, HEARTBEAT_PONG, ServerMessageType} from '@missiv/common';
+import {
+	HEARTBEAT_PING,
+	HEARTBEAT_PONG,
+	MAX_ROOM_CONTENT_LENGTH,
+	MAX_ROOM_HISTORY_PAGE,
+	MESSAGE_ID_WINDOW_MS,
+	ROOM_JOIN_PAGE,
+	RoomClientFrameSchema,
+	ulidTime,
+	verifyRoomMessage,
+	type RoomMessageToSend,
+	type RoomServerFrame,
+} from '@missiv/common';
 import {verifyRequestSignature} from 'delegated-identity';
 import {Env} from './env.js';
 import {identityFromEnv} from './identity.js';
@@ -10,35 +44,76 @@ import {MissivError} from './errors.js';
 import {createCurriedJSONRPC} from 'remote-procedure-call';
 import {Methods} from 'eip-1193';
 import {RemoteSQL} from 'remote-sql';
+import type {RoomHistory} from './rooms/history.js';
 
 export type Session = {
 	/** what a login signature names: the server's origin and the room's path */
 	serverOrigin: string;
 	path: string;
-	address?: `0x${string}`;
-	publicKey?: `0x${string}`;
 	id: string;
 	challenge: string;
 	quit?: boolean;
-	blockedMessages?: string[];
 	limiter?: RateLimiterClient;
 	domain: string;
 	authorization: string | undefined;
+	/** a gated room's contract admitted this member (always false in a public room) */
 	authorized: boolean;
+	/** the member logged in: its account, its handle ('' for none), its key set's signing key and keyRef */
+	address?: `0x${string}`;
+	handle?: string;
+	publicKey?: `0x${string}`;
+	keyRef?: `0x${string}`;
+	/** when the contract last admitted it (ms) */
+	admittedAt?: number;
 };
 
-type HybernatedData = Record<string, unknown> & {
-	/** what a login signature names: the server's origin and the room's path */
-	serverOrigin: string;
-	path: string;
-	address?: `0x${string}`;
-	publicKey?: `0x${string}`;
-	domain: string;
-	authorization: string | undefined;
-	authorized: boolean;
-	challenge: string;
-	id: string;
+/** What a socket carries through hibernation: the session, without its rate limiter, and the room it is in. */
+type HibernatedData = Omit<Session, 'limiter' | 'quit'> & {
+	limiterId?: string;
+	identifier?: Room<Env>['identifier'];
 };
+
+/** A room's settings, from the deployment's environment (ADR-0009). */
+export type RoomConfig = {historyLimit: number; admissionTTLMs: number; maxMessageLength: number};
+
+function integerOf(name: string, value: string | undefined, fallback: number, min: number, max: number): number {
+	if (value === undefined || value === '') {
+		return fallback;
+	}
+	const parsed = Number(value);
+	if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+		throw new Error(`${name} must be an integer from ${min} to ${max}, got ${value}`);
+	}
+	return parsed;
+}
+
+/** `ROOM_HISTORY_LIMIT` (10000, 0 for every message), `ROOM_ADMISSION_TTL_SECONDS` (60), `ROOM_MESSAGE_MAX_LENGTH` (1024). */
+export function roomConfigFromEnv(env: Env): RoomConfig {
+	return {
+		historyLimit: integerOf('ROOM_HISTORY_LIMIT', env.ROOM_HISTORY_LIMIT, 10_000, 0, Number.MAX_SAFE_INTEGER),
+		admissionTTLMs:
+			integerOf('ROOM_ADMISSION_TTL_SECONDS', env.ROOM_ADMISSION_TTL_SECONDS, 60, 1, 7 * 24 * 3600) * 1000,
+		maxMessageLength: integerOf(
+			'ROOM_MESSAGE_MAX_LENGTH',
+			env.ROOM_MESSAGE_MAX_LENGTH,
+			1024,
+			1,
+			MAX_ROOM_CONTENT_LENGTH,
+		),
+	};
+}
+
+/** A contract's verdict on a member: admitted, refused, or unavailable (no verdict: the chain could not be asked). */
+export type Admission = 'admitted' | 'refused' | 'unavailable';
+
+/** The handle a room naming `(handle)` requires: 32 bytes as 64 lowercase hex characters. */
+const HANDLE_BYTES32 = /^[0-9a-f]{64}$/;
+
+function randomHex(): string {
+	return Array.from(crypto.getRandomValues(new Uint8Array(32)))
+		.map((b) => b.toString(16).padStart(2, '0'))
+		.join('');
+}
 
 export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 	lastTimestamp: number = 0;
@@ -52,6 +127,10 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 
 	abstract getDB(env: Env): RemoteSQL;
 	abstract getRateLimiter(env: Env, idOrName: ServerObjectId | string): ServerObject;
+	/** where this room's messages are kept (ADR-0009) */
+	abstract getRoomHistory(): RoomHistory;
+	/** run `sweepAdmissions` at `at` (ms), replacing any earlier plan; none when undefined */
+	abstract scheduleSweep(at: number | undefined): void;
 
 	constructor(env: CustomEnv) {
 		super();
@@ -64,28 +143,25 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		this.dbStorage = new SQLKeyDirectory(db);
 
 		this.getWebSockets().forEach((webSocket) => {
-			// The constructor may have been called when waking up from hibernation,
-			// so get previously serialized metadata for any existing WebSockets.
-			// this apply to system like cloudflare worker that can recover from hibernation
-			// other implementation like bun, do nothing here, but it is fine since they do not hibernate
-			// TODO implement hibernation for bun ?
-			let hibernatedData = this.retrieveSocketData(webSocket) as HybernatedData;
-
-			// Set up our rate limiter client.
-			// The client itself can't have been in the attachment, because structured clone doesn't work on functions.
-			// DO ids aren't cloneable, restore the ID from its hex string
-			let limiter = hibernatedData
+			// The constructor may have been called when waking up from hibernation, so the
+			// sessions come back from their sockets' attachments (Cloudflare; a process does
+			// not hibernate and has none).
+			const hibernated = this.retrieveSocketData(webSocket) as HibernatedData | undefined;
+			if (!hibernated || !hibernated.id) {
+				return;
+			}
+			const {limiterId, identifier, ...session} = hibernated;
+			const limiter = limiterId
 				? new RateLimiterClient(
-						() => this.getRateLimiter(this.env, hibernatedData.limiterId as string),
+						() => this.getRateLimiter(this.env, limiterId),
 						(err: any) => webSocket.close(1011, err.stack),
 					)
 				: undefined;
-
-			// We don't send any messages to the client until it has sent us the initial user info
-			// message. Until then, we will queue messages in `session.blockedMessages`.
-			// This could have been arbitrarily large, so we won't put it in the attachment.
-			let blockedMessages: string[] = [];
-			this.sessions.set(webSocket, {...hibernatedData, limiter, blockedMessages});
+			this.sessions.set(webSocket, {...session, limiter});
+			if (identifier && !this.identifier) {
+				// the room, from a socket of it (an alarm after an eviction has no request)
+				this.identifier = identifier;
+			}
 		});
 	}
 
@@ -95,7 +171,7 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 	 * signs): an error response, or undefined when the socket may be upgraded.
 	 */
 	prepareConnection(request: Request): Response | undefined {
-		const name = request.url.split('/').slice(-2)[0];
+		const name = decodeURIComponent(request.url.split('/').slice(-2)[0]);
 		if (!this.identifier) {
 			if (!name.startsWith('@')) {
 				return new Response(`Invalid Room Name: ${name} (needs to start with "@")`, {status: 400});
@@ -131,50 +207,65 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		return new Response('not found', {status: 404});
 	}
 
-	pendingSessionSend(session: Session, ws: WebSocket, message: string | ServerMessageType) {
-		if (typeof message !== 'string') {
-			message = JSON.stringify(message);
+	private config(): RoomConfig {
+		return roomConfigFromEnv(this.env);
+	}
+
+	/** whether `session` may read: any session of a public room, an admitted one of a gated room */
+	private reads(session: Session): boolean {
+		return !session.authorization || session.authorized;
+	}
+
+	/** a frame to one socket, if its session may read */
+	private deliver(session: Session, ws: WebSocket, frame: string | RoomServerFrame) {
+		if (this.reads(session)) {
+			ws.send(typeof frame === 'string' ? frame : JSON.stringify(frame));
 		}
-		if (session.authorization && !session.authorized) {
-			if (!session.blockedMessages) {
-				session.blockedMessages = [];
-			}
-			session.blockedMessages.push(message);
-		} else {
-			ws.send(message);
-		}
+	}
+
+	send(ws: WebSocket, frame: RoomServerFrame) {
+		ws.send(JSON.stringify(frame));
+	}
+
+	/** what a socket's attachment keeps of its session (and the room, for an alarm after an eviction) */
+	private persist(ws: WebSocket, session: Session, limiterId?: string) {
+		// every field named, an absent one as undefined: an attachment is merged, not replaced
+		this.saveSocketData(ws, {
+			serverOrigin: session.serverOrigin,
+			path: session.path,
+			id: session.id,
+			challenge: session.challenge,
+			domain: session.domain,
+			authorization: session.authorization,
+			authorized: session.authorized,
+			address: session.address,
+			handle: session.handle,
+			publicKey: session.publicKey,
+			keyRef: session.keyRef,
+			admittedAt: session.admittedAt,
+			...(limiterId !== undefined ? {limiterId} : {}),
+			identifier: this.identifier,
+		});
 	}
 
 	async webSocketOpen(ws: WebSocket, metadata: {ip?: string}) {
 		if (!this.identifier) {
 			throw new Error(`Room identifier is not set`);
 		}
-		const storage = this.getStorage();
+		const challenge = randomHex();
+		const id = randomHex();
 
-		const challenge: string = Array.from(crypto.getRandomValues(new Uint8Array(32)))
-			.map((b) => b.toString(16).padStart(2, '0'))
-			.join('');
-		const id: string = Array.from(crypto.getRandomValues(new Uint8Array(32)))
-			.map((b) => b.toString(16).padStart(2, '0'))
-			.join('');
-
-		// Set up our rate limiter client.
+		// the rate limiter of the client's IP
 		const limiterId = metadata.ip || 'no-ip';
 		if (!metadata.ip) {
 			console.warn(`no ip`);
 		}
+		const limiter = new RateLimiterClient(
+			() => this.getRateLimiter(this.env, limiterId),
+			(err: any) => ws.close(1011, err.stack),
+		);
 
-		// TODO find another mechanism if ip is not available for some reason ?
-		let limiter = limiterId
-			? new RateLimiterClient(
-					() => this.getRateLimiter(this.env, limiterId),
-					(err: any) => ws.close(1011, err.stack),
-				)
-			: undefined;
-
-		// Create our session and add it to the sessions map.
-		let session: Session & {blockedMessages: string[]} = {
-			blockedMessages: [],
+		const session: Session = {
 			limiter,
 			challenge,
 			id,
@@ -184,52 +275,34 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			serverOrigin: this.identifier.serverOrigin,
 			path: this.identifier.path,
 		};
-		if (limiterId) {
-			this.saveSocketData(ws, {
-				limiterId,
-				domain: session.domain,
-				authorization: session.authorization,
-				authorized: false,
-				challenge: session.challenge,
-				id: session.id,
-				serverOrigin: session.serverOrigin,
-				path: session.path,
-			});
-		} else {
-			this.saveSocketData(ws, {
-				domain: session.domain,
-				authorization: session.authorization,
-				authorized: false,
-				challenge: session.challenge,
-				id: session.id,
-				serverOrigin: session.serverOrigin,
-				path: session.path,
-			});
-		}
+		this.persist(ws, session, limiterId);
 		this.sessions.set(ws, session);
 
-		// Queue "join" messages for all online users, to populate the client's roster.
-		for (let otherSession of this.sessions.values()) {
-			if (otherSession.address && otherSession.publicKey) {
-				this.pendingSessionSend(session, ws, {
-					joined: otherSession.address,
-					publicKey: otherSession.publicKey,
-					id: otherSession.id,
+		// a public room's reader sees the roster and the newest page at once; a gated
+		// room's, once admitted
+		await this.welcome(ws, session);
+		// the challenge a login signs (fresh per socket, so a login cannot be replayed)
+		this.send(ws, {type: 'challenge', challenge, id});
+	}
+
+	/** the roster and the newest page, to a session that may read */
+	private async welcome(ws: WebSocket, session: Session) {
+		if (!this.reads(session)) {
+			return;
+		}
+		for (const [otherWS, other] of this.sessions) {
+			if (otherWS !== ws && other.address && other.publicKey && this.reads(other)) {
+				this.deliver(session, ws, {
+					type: 'joined',
+					address: other.address,
+					handle: other.handle ?? '',
+					id: other.id,
+					publicKey: other.publicKey,
 				});
 			}
 		}
-
-		// Load the last 100 messages from the chat history stored on disk, and send them to the
-		// client.
-		let fromStorage = await storage.list<string>({reverse: true, limit: 100});
-		let backlog = [...fromStorage.values()];
-		backlog.reverse();
-		backlog.forEach((value) => {
-			this.pendingSessionSend(session, ws, value);
-		});
-
-		// the challenge a login signs (fresh per socket, so a login cannot be replayed)
-		this.send(ws, {challenge, id});
+		const page = await this.getRoomHistory().page(this.identifier!.name, {limit: ROOM_JOIN_PAGE});
+		this.deliver(session, ws, {type: 'history', messages: page.messages, hasMore: page.hasMore});
 	}
 
 	async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string) {
@@ -240,115 +313,180 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			return;
 		}
 		try {
-			const storage = this.getStorage();
-
-			let session = this.sessions.get(ws);
+			const session = this.sessions.get(ws);
 			if (!session) {
 				// This should never happen.
 				console.error('WebSocket message received for unknown client.');
-				this.send(ws, {error: 'WebSocket message received for unknown client.'});
+				this.send(ws, {type: 'error', error: 'WebSocket message received for unknown client.', code: 'internal'});
 				ws.close(1011, 'WebSocket broken.');
 				return;
 			}
 			if (session.quit) {
-				// Whoops, when trying to send to this WebSocket in the past, it threw an exception and
-				// we marked it broken. But somehow we got another message? I guess try sending a
-				// close(), which might throw, in which case we'll try to send an error, which will also
-				// throw, and whatever, at least we won't accept the message. (This probably can't
-				// actually happen. This is defensive coding.)
 				ws.close(1011, 'WebSocket broken.');
 				return;
 			}
 
-			// Check if the user is over their rate limit and reject the message if so.
+			let json: unknown;
+			try {
+				json = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message));
+			} catch {
+				this.send(ws, {type: 'error', error: 'expected a JSON frame', code: 'invalid_request'});
+				return;
+			}
+			const parsed = RoomClientFrameSchema.safeParse(json);
+			if (!parsed.success) {
+				const messageID = (json as {message?: {messageID?: unknown}})?.message?.messageID;
+				this.send(ws, {
+					type: 'error',
+					error: `invalid frame: ${parsed.error.issues.map((i) => i.message).join(', ')}`,
+					code: 'invalid_request',
+					...(typeof messageID === 'string' ? {messageID} : {}),
+				});
+				return;
+			}
+			const frame = parsed.data;
+
+			if (frame.type === 'history') {
+				// a read, not charged to the rate limiter
+				await this.answerHistory(ws, session, frame);
+				return;
+			}
+
+			// Check if the user is over their rate limit and reject the frame if so.
 			if (session.limiter && !session.limiter.checkLimit()) {
 				this.send(ws, {
+					type: 'error',
 					error: 'Your IP is being rate-limited, please try again later.',
 					code: 'rate_limited',
+					...(frame.type === 'message' ? {messageID: frame.message.messageID} : {}),
 				});
 				return;
 			}
 
-			const data: ClientMessageType = JSON.parse(
-				typeof message === 'string' ? message : new TextDecoder().decode(message),
-			);
-
-			if ('logout' in data) {
-				if (session.address) {
-					this.broadcast({quit: session.address, id: session.id});
-					this.saveSocketData(ws, {address: undefined, publicKey: undefined});
-					delete session.address;
-					delete session.publicKey;
-				} else {
-					console.warn(`no address while logging out`);
-					// ignore
+			switch (frame.type) {
+				case 'login':
+					await this.login(ws, session, frame);
 					return;
-				}
-			} else if ('address' in data) {
-				await this.login(ws, session, data);
-				return;
+				case 'logout':
+					if (session.address) {
+						this.logout(ws, session);
+					}
+					return;
+				case 'message':
+					await this.receive(ws, session, frame.message);
+					return;
 			}
-
-			if (!session.address) {
-				this.send(ws, {error: 'Not Logged In!', code: 'unauthenticated'});
-				return;
-			}
-			if (session.authorization && !session.authorized) {
-				// a contract-gated room: only a session the contract admitted may write
-				this.send(ws, {error: 'Not authorized in this room', code: 'forbidden'});
-				return;
-			}
-
-			if (!('message' in data && data.message)) {
-				this.send(ws, {error: 'Expected message field', code: 'invalid_request'});
-				return;
-			}
-
-			// Block people from sending overly long messages. This is also enforced on the client,
-			// so to trigger this the user must be bypassing the client code.
-			if (data.message.length > 256) {
-				this.send(ws, {error: 'Message too long.', code: 'invalid_request'});
-				return;
-			}
-
-			// Add timestamp. Here's where this.lastTimestamp comes in -- if we receive a bunch of
-			// messages at the same time (or if the clock somehow goes backwards????), we'll assign
-			// them sequential timestamps, so at least the ordering is maintained.
-			const messageReformated: ServerMessageType = {
-				timestamp: Math.max(Date.now(), this.lastTimestamp + 1),
-				message: data.message,
-				from: session.address,
-			};
-			this.lastTimestamp = messageReformated.timestamp;
-
-			let dataStr = JSON.stringify(messageReformated);
-			this.broadcast(dataStr);
-
-			let key = new Date(messageReformated.timestamp).toISOString();
-			await storage.put(key, dataStr);
 		} catch (err: any) {
-			// Report any exceptions directly back to the client. As with our handleErrors() this
-			// probably isn't what you'd want to do in production, but it's convenient when testing.
+			// the detail goes to the log; the client learns only that it failed
 			console.error(err);
-			this.send(ws, {error: 'internal error', code: 'internal'});
+			this.send(ws, {type: 'error', error: 'internal error', code: 'internal'});
 		}
+	}
+
+	private async answerHistory(ws: WebSocket, session: Session, frame: {before?: number; limit?: number}) {
+		if (!this.reads(session)) {
+			this.send(ws, {type: 'error', error: 'Not authorized in this room', code: 'forbidden'});
+			return;
+		}
+		const limit = Math.min(frame.limit ?? MAX_ROOM_HISTORY_PAGE, MAX_ROOM_HISTORY_PAGE);
+		const page = await this.getRoomHistory().page(this.identifier!.name, {before: frame.before, limit});
+		this.send(ws, {
+			type: 'history',
+			messages: page.messages,
+			hasMore: page.hasMore,
+			...(frame.before !== undefined ? {before: frame.before} : {}),
+		});
+	}
+
+	/**
+	 * A message from a logged-in member (admitted, in a gated room, its
+	 * admission renewed when older than the TTL): its room, domain, sender,
+	 * handle and key set the session's, its length within the limit, its
+	 * messageID's time within the window, its signature valid for the session's
+	 * signing key; then stored, and relayed to every reader (a retry answers the
+	 * stored message to its sender only).
+	 */
+	private async receive(ws: WebSocket, session: Session, message: RoomMessageToSend) {
+		const refuse = (code: string, error: string, extra: object = {}) =>
+			this.send(ws, {type: 'error', error, code, messageID: message.messageID, ...extra});
+		if (!session.address) {
+			refuse('unauthenticated', 'Not Logged In!');
+			return;
+		}
+		if (session.authorization) {
+			if (!session.authorized) {
+				refuse('forbidden', 'Not authorized in this room');
+				return;
+			}
+			if (!(await this.ensureAdmitted(ws, session))) {
+				return;
+			}
+		}
+		const room = this.identifier!;
+		if (message.room !== room.name || message.domain !== room.domain) {
+			refuse('invalid_request', 'the message is for another room');
+			return;
+		}
+		if (
+			message.sender !== session.address ||
+			message.senderHandle !== (session.handle ?? '') ||
+			message.senderKeyRef !== session.keyRef
+		) {
+			refuse('forbidden', 'the message is not from the member logged in on this socket');
+			return;
+		}
+		const config = this.config();
+		if (message.content.length === 0 || message.content.length > config.maxMessageLength) {
+			refuse('invalid_request', `a room message holds 1 to ${config.maxMessageLength} characters`);
+			return;
+		}
+		const now = Date.now();
+		if (!(Math.abs(ulidTime(message.messageID) - now) <= MESSAGE_ID_WINDOW_MS)) {
+			refuse('stale', 'the messageID is outside the accepted window: sign the message again', {
+				details: {serverTime: now},
+			});
+			return;
+		}
+		if (!session.publicKey || !(await verifyRoomMessage(message, session.publicKey))) {
+			refuse('forbidden', "the message's signature does not verify against its sender's key set");
+			return;
+		}
+		// the server's time, never going back within this room
+		const timestamp = Math.max(now, this.lastTimestamp + 1);
+		this.lastTimestamp = timestamp;
+		const result = await this.getRoomHistory().append(room.name, message, timestamp, config.historyLimit);
+		if (result.status === 'conflict') {
+			refuse('conflict', 'another message is stored under this messageID');
+			return;
+		}
+		if (result.status === 'duplicate') {
+			this.send(ws, {type: 'message', message: result.message});
+			return;
+		}
+		this.broadcast({type: 'message', message: result.message});
 	}
 
 	/**
 	 * A login: the signing key of the address's current key set in the room's
-	 * domain signed the challenge (delegated-identity's Ed25519 envelope), and, in a contract-gated room, the
-	 * contract admits the address. Nothing about the session changes unless both
-	 * hold: a refused login leaves it as it was.
+	 * domain signed the challenge (delegated-identity's Ed25519 envelope), and,
+	 * in a contract-gated room, the contract admits the member (the account as
+	 * the handle). Nothing about the session changes unless both hold: a
+	 * refused login leaves it as it was.
 	 */
-	async login(ws: WebSocket, session: Session, data: {address: `0x${string}`; signature: string}) {
-		if (!data.signature) {
-			this.send(ws, {error: 'Expected signature', code: 'invalid_request'});
+	async login(ws: WebSocket, session: Session, frame: {address: `0x${string}`; handle?: string; signature: string}) {
+		const handle = frame.handle ?? '';
+		if (session.authorization?.includes('(handle)') && !HANDLE_BYTES32.test(handle)) {
+			this.send(ws, {
+				type: 'error',
+				error: 'this room admits a handle of 32 bytes (64 lowercase hex characters)',
+				code: 'invalid_request',
+			});
 			return;
 		}
-		const address = data.address.toLowerCase() as `0x${string}`;
+		const address = frame.address.toLowerCase() as `0x${string}`;
 		const {domainUser} = await this.dbStorage.getDomainUser(session.domain, address);
 		if (!domainUser) {
-			this.send(ws, {error: `User not found on domain: ${session.domain}`, code: 'unauthenticated'});
+			this.send(ws, {type: 'error', error: `User not found on domain: ${session.domain}`, code: 'unauthenticated'});
 			return;
 		}
 		const checked = await verifyRequestSignature({
@@ -356,14 +494,14 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			method: 'GET',
 			path: session.path,
 			body: session.challenge,
-			signature: data.signature,
+			signature: frame.signature,
 			publicKey: domainUser.keySet.signing.publicKey,
 		});
 		if (!checked.ok) {
-			this.send(ws, {error: 'Invalid signature', code: 'unauthenticated'});
+			this.send(ws, {type: 'error', error: 'Invalid signature', code: 'unauthenticated'});
 			return;
 		}
-		if (session.address === domainUser.user) {
+		if (session.address === domainUser.user && (session.handle ?? '') === handle) {
 			return;
 		}
 		// a contract account checked again on its identity chain, as a session's opening is (ADR-0007)
@@ -371,84 +509,186 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			await recheckDomainUser(identityFromEnv(this.env), domainUser, this.dbStorage);
 		} catch (err) {
 			if (err instanceof MissivError) {
-				this.send(ws, {error: err.message, code: err.code});
+				this.send(ws, {type: 'error', error: err.message, code: err.code});
 				return;
 			}
 			throw err;
 		}
 
-		let authorized = false;
+		const wasReading = this.reads(session);
 		if (session.authorization) {
-			authorized = await this.isAuthorized(session.authorization, domainUser.user);
-			if (!authorized) {
-				this.send(ws, {error: 'authorization not passed', code: 'forbidden'});
+			const admission = await this.admission(session.authorization, domainUser.user, handle);
+			if (admission !== 'admitted') {
+				this.send(
+					ws,
+					admission === 'refused'
+						? {type: 'error', error: 'authorization not passed', code: 'forbidden'}
+						: {type: 'error', error: "the room's chain cannot be read now: try again", code: 'unavailable'},
+				);
 				return;
 			}
 		}
 
 		if (session.address) {
-			this.broadcast({quit: session.address, id: session.id});
+			this.broadcast({type: 'quit', address: session.address, handle: session.handle ?? '', id: session.id});
 		}
 		session.address = domainUser.user;
+		session.handle = handle;
 		session.publicKey = domainUser.keySet.signing.publicKey;
-		session.authorized = authorized;
-		// attached to the socket so it survives hibernation
-		this.saveSocketData(ws, {address: session.address, publicKey: session.publicKey, authorized});
-
-		// deliver what was queued while the session could not read
-		if (session.blockedMessages) {
-			session.blockedMessages.forEach((queued) => ws.send(queued));
-			delete session.blockedMessages;
+		session.keyRef = domainUser.keyRef;
+		if (session.authorization) {
+			session.authorized = true;
+			session.admittedAt = Date.now();
 		}
-		this.broadcast({joined: session.address, id: session.id, publicKey: session.publicKey});
+		this.persist(ws, session);
+
+		if (!wasReading) {
+			// admitted: the roster and the newest page, as a public room's reader gets them on opening
+			await this.welcome(ws, session);
+		}
+		this.broadcast({
+			type: 'joined',
+			address: session.address,
+			handle,
+			id: session.id,
+			publicKey: session.publicKey,
+		});
+		this.planSweep();
+	}
+
+	/** End the member's login (in a gated room its reading too); the room is told it quit. */
+	private logout(ws: WebSocket, session: Session) {
+		const quit: RoomServerFrame = {
+			type: 'quit',
+			address: session.address!,
+			handle: session.handle ?? '',
+			id: session.id,
+		};
+		// to itself first: a gated room's session no longer reads once logged out
+		this.send(ws, quit);
+		delete session.address;
+		delete session.handle;
+		delete session.publicKey;
+		delete session.keyRef;
+		delete session.admittedAt;
+		session.authorized = false;
+		this.persist(ws, session);
+		this.broadcast(quit, ws);
+		this.planSweep();
 	}
 
 	/**
-	 * Whether the room's contract admits `address`: an `eth_call` of the
-	 * authorization's call data, `(address)` replaced by the address, against the
-	 * chain configured as `CHAIN_<chainId>`, must return the expected result. Any
-	 * failure is a refusal; its detail goes to the log, not to the client.
+	 * In a gated room, a logged-in member's admission, renewed when older than
+	 * the TTL: true while it holds (or the chain cannot say), false once the
+	 * contract refused it, the session then demoted (logged out, told `forbidden`).
 	 */
-	async isAuthorized(authorization: string, address: `0x${string}`): Promise<boolean> {
+	async ensureAdmitted(ws: WebSocket, session: Session, now: number = Date.now()): Promise<boolean> {
+		if (!session.authorization || !session.address) {
+			return true;
+		}
+		if (session.admittedAt !== undefined && now - session.admittedAt < this.config().admissionTTLMs) {
+			return true;
+		}
+		const admission = await this.admission(session.authorization, session.address, session.handle ?? '');
+		if (admission === 'admitted') {
+			session.admittedAt = Date.now();
+			this.persist(ws, session);
+			return true;
+		}
+		if (admission === 'unavailable') {
+			console.error(
+				`room ${this.identifier?.name}: admission of ${session.address} not renewed, the chain is unavailable`,
+			);
+			return true;
+		}
+		this.send(ws, {type: 'error', error: 'no longer admitted to this room', code: 'forbidden'});
+		this.logout(ws, session);
+		return false;
+	}
+
+	/** Renew every stale admission of the room (the sweep for sessions that only read), then plan the next sweep. */
+	async sweepAdmissions(now: number = Date.now()): Promise<void> {
+		const ttl = this.config().admissionTTLMs;
+		const due = [...this.sessions].filter(
+			([, session]) =>
+				session.authorization &&
+				session.address &&
+				session.authorized &&
+				(session.admittedAt === undefined || now - session.admittedAt >= ttl),
+		);
+		await Promise.all(due.map(([ws, session]) => this.ensureAdmitted(ws, session, now)));
+		this.planSweep();
+	}
+
+	/** The next sweep: when the oldest admission of the room expires; none without one. */
+	planSweep() {
+		if (!this.identifier?.authorization) {
+			return;
+		}
+		const ttl = this.config().admissionTTLMs;
+		let next: number | undefined;
+		for (const session of this.sessions.values()) {
+			if (session.address && session.authorized) {
+				const due = (session.admittedAt ?? 0) + ttl;
+				next = next === undefined ? due : Math.min(next, due);
+			}
+		}
+		this.scheduleSweep(next);
+	}
+
+	/**
+	 * Whether the room's contract admits the member: an `eth_call` of the
+	 * authorization's call data, `(address)` replaced by the account (20 bytes)
+	 * and `(handle)` by the handle (32 bytes), against the chain configured as
+	 * `CHAIN_<chainId>`, must return the expected result. A malformed
+	 * authorization, another result or a reverted call refuses; a chain not
+	 * configured or an RPC that cannot be reached is `unavailable`.
+	 */
+	async admission(authorization: string, address: `0x${string}`, handle: string): Promise<Admission> {
 		const [chainId, contractAddress, callData, expectedResult] = authorization.split(':');
+		if (!contractAddress || !callData || !expectedResult) {
+			console.error(`room authorization malformed: ${authorization}`);
+			return 'refused';
+		}
 		const chainURL = this.env[`CHAIN_${chainId}`];
-		if (!chainURL || !contractAddress || !callData || !expectedResult) {
-			console.error(`room authorization: chain ${chainId} not configured or authorization malformed`);
-			return false;
+		if (!chainURL) {
+			console.error(`room authorization: chain ${chainId} not configured (CHAIN_${chainId})`);
+			return 'unavailable';
 		}
 		try {
 			const rpc = createCurriedJSONRPC<Methods>(chainURL);
 			const response = await rpc.call('eth_call')([
 				{
 					to: contractAddress as `0x${string}`,
-					data: callData.replaceAll('(address)', address.slice(2)) as `0x${string}`,
+					data: callData.replaceAll('(address)', address.slice(2)).replaceAll('(handle)', handle) as `0x${string}`,
 				},
 			]);
 			if (!response.success) {
-				console.error(`room authorization: eth_call failed`, response.error);
-				return false;
+				const error = response.error as {code?: number; message?: string} | undefined;
+				const reverted = error?.code === 3 || /revert/i.test(String(error?.message ?? ''));
+				if (!reverted) {
+					console.error(`room authorization: eth_call failed`, response.error);
+				}
+				return reverted ? 'refused' : 'unavailable';
 			}
-			return String(response.value).toLowerCase() === expectedResult.toLowerCase();
+			return String(response.value).toLowerCase() === expectedResult.toLowerCase() ? 'admitted' : 'refused';
 		} catch (err) {
 			console.error(`room authorization: eth_call failed`, err);
-			return false;
+			return 'unavailable';
 		}
-	}
-
-	send(ws: WebSocket, msg: ServerMessageType) {
-		ws.send(JSON.stringify(msg));
 	}
 
 	// On "close" and "error" events, remove the WebSocket from the sessions list and broadcast
 	// a quit message.
 	async closeOrErrorHandler(ws: WebSocket) {
-		let session = this.sessions.get(ws);
+		const session = this.sessions.get(ws);
 		if (session) {
 			session.quit = true;
 			this.sessions.delete(ws);
 			if (session.address) {
-				this.broadcast({quit: session.address, id: session.id});
+				this.broadcast({type: 'quit', address: session.address, handle: session.handle ?? '', id: session.id});
 			}
+			this.planSweep();
 		}
 	}
 
@@ -461,18 +701,16 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		this.closeOrErrorHandler(ws);
 	}
 
-	// broadcast() broadcasts a message to all clients.
-	broadcast(message: string | ServerMessageType) {
-		// Apply JSON if we weren't given a string to start with.
-		if (typeof message !== 'string') {
-			message = JSON.stringify(message);
-		}
-
-		// Iterate over all the sessions sending them messages.
-		let quitters: Session[] = [];
+	/** A frame to every session that may read (but `except`). */
+	broadcast(frame: string | RoomServerFrame, except?: WebSocket) {
+		const data = typeof frame === 'string' ? frame : JSON.stringify(frame);
+		const quitters: Session[] = [];
 		this.sessions.forEach((session, ws) => {
+			if (ws === except) {
+				return;
+			}
 			try {
-				this.pendingSessionSend(session, ws, message);
+				this.deliver(session, ws, data);
 			} catch (err) {
 				// Whoops, this connection is dead. Remove it from the map and arrange to notify
 				// everyone below.
@@ -481,10 +719,9 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 				this.sessions.delete(ws);
 			}
 		});
-
 		quitters.forEach((quitter) => {
 			if (quitter.address) {
-				this.broadcast({quit: quitter.address, id: quitter.id});
+				this.broadcast({type: 'quit', address: quitter.address, handle: quitter.handle ?? '', id: quitter.id});
 			}
 		});
 	}

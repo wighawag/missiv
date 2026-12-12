@@ -29,6 +29,9 @@ import {
 	MessageSchema,
 	newULID,
 	pairwiseKeyID,
+	RoomMessageSchema,
+	domainOfRoom,
+	verifyRoomMessage,
 	sameMember,
 	signMessage,
 	toMember,
@@ -43,6 +46,7 @@ import {
 	type PublicKeySet,
 	type RegisteredKeySet,
 	type ResponseGetKeySet,
+	type RoomMessage,
 	type String0x
 } from '@missiv/common';
 import { checkSenderHandle, type HandleResolver, type HandleStatus } from './handles.js';
@@ -634,6 +638,98 @@ async function openSignedMessage(
 		openedCache.set(cacheID, opened);
 	}
 	return opened;
+}
+
+// ------------------------------------------------------------------------------------------------
+// the room message (ADR-0009): signed by its sender, in clear
+// ------------------------------------------------------------------------------------------------
+
+/** A room message as the client shows it: its text, or why it cannot be shown. */
+export type OpenedRoomMessage = Omit<RoomMessage, 'content'> &
+	(
+		| {
+				content: string;
+				error?: undefined;
+				/**
+				 * for a message whose `senderHandle` is set: the app's handle resolver's
+				 * verdict (`HandleStatus`; `unchecked` without one), asked with the room's
+				 * name as the scope's `namespace`. In a room whose contract names `(handle)`
+				 * the server admitted the member as that handle; elsewhere it is the
+				 * account's claim
+				 */
+				senderHandleStatus?: HandleStatus;
+		  }
+		| { content?: undefined; error: { code: 'unverified'; message: string } }
+	);
+
+const openedRoomCache = new Map<string, OpenedRoomMessage>();
+
+/**
+ * Check one room message: the sender's key set, fetched by `senderKeyRef`
+ * through `getKeySet` (current or replaced), against its keyRef and the
+ * sender's ownership proof (on the app's identity chain with `identity`); the
+ * signature against its signing key; its domain the room's. One that fails is
+ * `unverified`, never thrown (a key set a contract account no longer accepts
+ * included: rooms carry no "revoked since" marker). A `getKeySet` that throws,
+ * an unreadable chain or a resolver that throws is no verdict: thrown.
+ */
+export async function openRoomMessage(
+	message: RoomMessage,
+	keySets: KeySetSource,
+	identity?: IdentityOptions,
+	handles?: HandleResolver
+): Promise<OpenedRoomMessage> {
+	const cacheID = JSON.stringify([
+		message.domain,
+		message.room,
+		message.messageID,
+		message.sender,
+		message.senderHandle,
+		message.senderKeyRef,
+		message.content,
+		message.signature
+	]);
+	let opened = identity?.chain ? undefined : openedRoomCache.get(cacheID);
+	if (!opened) {
+		const { content, ...rest } = message;
+		const unverified = (): OpenedRoomMessage => ({
+			...rest,
+			error: { code: 'unverified', message: 'this message is not signed by its sender' }
+		});
+		opened = await (async (): Promise<OpenedRoomMessage> => {
+			const parsed = RoomMessageSchema.safeParse(message);
+			if (!parsed.success || parsed.data.domain !== domainOfRoom(parsed.data.room)) {
+				return unverified();
+			}
+			const valid = parsed.data;
+			const senderKeySet = await fetchKeySet(keySets, valid.domain, valid.senderKeyRef);
+			if (!senderKeySet) {
+				return unverified();
+			}
+			const verdict = await checkKeySet(
+				senderKeySet,
+				{ address: valid.sender, domain: valid.domain, keyRef: valid.senderKeyRef },
+				identity
+			);
+			if (
+				verdict !== true ||
+				!(await verifyRoomMessage(valid, senderKeySet.keySet.signing.publicKey))
+			) {
+				return unverified();
+			}
+			return { ...rest, content };
+		})();
+		if (!identity?.chain) {
+			openedRoomCache.set(cacheID, opened);
+		}
+	}
+	if (opened.error || !message.senderHandle) {
+		return opened;
+	}
+	return {
+		...opened,
+		senderHandleStatus: await checkSenderHandle({ ...message, namespace: message.room }, handles)
+	};
 }
 
 /**

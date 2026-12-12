@@ -14,8 +14,9 @@ import {
 	type Account,
 	type RoomSocket,
 } from '@missiv/client';
-import {createInProcessRooms} from '@missiv/server';
-import {deriveKeySet} from 'delegated-identity';
+import {createInProcessRooms, SQLRoomHistory} from '@missiv/server';
+import {deriveKeySet, keySetRef} from 'delegated-identity';
+import {newULID, signRoomMessage} from '@missiv/common';
 import {
 	accountOf,
 	conversationIDOf,
@@ -24,6 +25,7 @@ import {
 	mintSessionToken,
 	SESSION_SECRET,
 	newKeySet,
+	publicOf,
 	DOMAIN,
 	APP_ORIGIN,
 	NAMESPACE,
@@ -599,8 +601,48 @@ describe('room', () => {
 			autoLogin: true,
 			createWebSocket,
 			reconnectDelayMs: 10,
+			// key sets read from the in-process server
+			endpoint: SERVER_URL,
+			fetch: h.app.request as any,
 		});
 	}
+
+	it('shows the newest page, verified, and older ones on loadOlder; a forged stored message as unverified', async () => {
+		const history = new SQLRoomHistory(h.db);
+		const room = `@${DOMAIN}`;
+		const keyRef = await keySetRef(publicOf(A.keySet));
+		for (let i = 1; i <= 60; i++) {
+			const message = {
+				domain: DOMAIN,
+				room,
+				messageID: newULID(),
+				sender: A.address,
+				senderHandle: '',
+				senderKeyRef: keyRef,
+				content: `m${i}`,
+			};
+			const signature = await signRoomMessage(
+				message,
+				i === 3 ? B.keySet.signing.privateKey : A.keySet.signing.privateKey,
+			);
+			await history.append(room, {...message, signature}, 1000 + i, 0);
+		}
+		const {createWebSocket} = inProcessSockets();
+		const store = roomOf(B, createWebSocket);
+		const stop = hold(store);
+		const newest = await until(store, (r) => r.step === 'Connected' && r.messages.length === 50);
+		expect(
+			newest.step === 'Connected' && [newest.hasOlder, newest.messages[0].content, newest.messages[49].content],
+		).toEqual([true, 'm11', 'm60']);
+		store.loadOlder();
+		const all = await until(store, (r) => r.step === 'Connected' && r.messages.length === 60);
+		if (all.step !== 'Connected') throw new Error('unreachable');
+		expect(all.hasOlder).toBe(false);
+		expect(all.messages.map((m) => m.seq)).toEqual(Array.from({length: 60}, (_, i) => i + 1));
+		expect(all.messages[2].error?.code).toBe('unverified');
+		expect(all.messages.filter((m) => m.error)).toHaveLength(1);
+		stop();
+	});
 
 	it('logs in, sends, and resolves a pending message by its echo', async () => {
 		const {createWebSocket} = inProcessSockets();
@@ -611,7 +653,34 @@ describe('room', () => {
 		await room.sendMessage('hello room');
 		const state = await until(room, (r) => r.step === 'Connected' && r.messages.some((m) => !m.pending));
 		if (state.step !== 'Connected') throw new Error('unreachable');
-		expect(state.messages.map((m) => [m.from, m.message, !!m.pending])).toEqual([[A.address, 'hello room', false]]);
+		expect(state.messages.map((m) => [m.from, m.content, !!m.pending, m.error])).toEqual([
+			[A.address, 'hello room', false, undefined],
+		]);
+		stop();
+	});
+
+	it('logs in and speaks as a handle: the roster and each message name it, its status by the resolver', async () => {
+		const {createWebSocket} = inProcessSockets();
+		const store = openRoom({
+			url: `ws://localhost/api/public/room/@${DOMAIN}/ws`,
+			registration: registrationOf(writable<Account>(accountOf(A))),
+			autoLogin: true,
+			createWebSocket,
+			reconnectDelayMs: 10,
+			endpoint: SERVER_URL,
+			fetch: h.app.request as any,
+			handle: 'e1',
+			handles: {holdings: async () => ({holdings: [{account: A.address}]})},
+		});
+		const stop = hold(store);
+		const joined = await until(store, (r) => r.step === 'Connected' && r.loginStatus === 'LoggedIn');
+		expect(joined.step === 'Connected' && joined.users.map((u) => [u.address, u.handle])).toEqual([[A.address, 'e1']]);
+		await wait(5);
+		await store.sendMessage('as e1');
+		const state = await until(store, (r) => r.step === 'Connected' && r.messages.some((m) => !m.pending));
+		expect(
+			state.step === 'Connected' && state.messages.map((m) => [m.handle, m.content, m.senderHandleStatus]),
+		).toEqual([['e1', 'as e1', 'held']]);
 		stop();
 	});
 
@@ -625,7 +694,7 @@ describe('room', () => {
 		await room.sendMessage('two'); // within the limiter's cooldown
 		const state = await until(room, (r) => r.step === 'Connected' && r.messages.every((m) => !m.pending));
 		if (state.step !== 'Connected') throw new Error('unreachable');
-		expect(state.messages.map((m) => [m.message, m.failed?.code])).toEqual([
+		expect(state.messages.map((m) => [m.content, m.failed?.code])).toEqual([
 			['one', undefined],
 			['two', 'rate_limited'],
 		]);

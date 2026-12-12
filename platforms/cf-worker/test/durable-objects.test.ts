@@ -20,6 +20,8 @@ import {
 	type MessageToSend,
 } from '@missiv/common';
 import {migrate, signSessionToken} from '@missiv/server';
+import {deriveKeySet, keySetRef, signRequest} from 'delegated-identity';
+import {signRoomMessage, type RoomServerFrame} from '@missiv/common';
 import {RemoteD1} from 'remote-sql-d1';
 import {
 	conversationObject,
@@ -640,6 +642,78 @@ describe('the public room', () => {
 		const ws = response.webSocket!;
 		ws.accept();
 		ws.close(1000, 'done');
+	});
+
+	it('relays a signed message through the Worker and keeps it in the room object, for the next socket (ADR-0009)', async () => {
+		const room = `@signed.${DOMAIN}`;
+		const keySet = deriveKeySet(`0x${'5a'.repeat(32)}`);
+		const publicKeySet = {
+			signing: {publicKey: keySet.signing.publicKey},
+			encryption: {publicKey: keySet.encryption.publicKey},
+		};
+		const keyRef = await keySetRef(publicKeySet);
+		const user = address();
+		const {keys} = createCloudflareStores(cfEnv, new Map());
+		await keys.register(user, keyRef, Date.now(), {
+			type: 'register',
+			domain: `signed.${DOMAIN}`,
+			appOrigin: `https://signed.${DOMAIN}`,
+			address: user,
+			keySet: publicKeySet,
+			ownershipSignature: SIGNATURE,
+		});
+		const open = async () => {
+			const response = await SELF.fetch(`https://missiv.test/api/public/room/${room}/ws`, {
+				headers: {Upgrade: 'websocket'},
+			});
+			expect(response.status).toBe(101);
+			const ws = response.webSocket!;
+			const frames: RoomServerFrame[] = [];
+			ws.addEventListener('message', (event) => frames.push(JSON.parse(event.data as string)));
+			ws.accept();
+			const until = async (test: () => boolean) => {
+				for (let i = 0; i < 200 && !test(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+				expect(test()).toBe(true);
+			};
+			return {ws, frames, until};
+		};
+		const writer = await open();
+		await writer.until(() => writer.frames.some((f) => f.type === 'challenge'));
+		const challenge = writer.frames.find((f) => f.type === 'challenge');
+		const signature = await signRequest(
+			{
+				serverOrigin: 'https://missiv.test',
+				method: 'GET',
+				path: `/api/public/room/${room}/ws`,
+				body: challenge?.type === 'challenge' ? challenge.challenge : '',
+			},
+			keySet.signing.privateKey,
+		);
+		writer.ws.send(JSON.stringify({type: 'login', address: user, signature}));
+		await writer.until(() => writer.frames.some((f) => f.type === 'joined'));
+		await new Promise((resolve) => setTimeout(resolve, 10)); // the login's rate-limit tick
+		const message = {
+			domain: `signed.${DOMAIN}`,
+			room,
+			messageID: newULID(),
+			sender: user,
+			senderHandle: '',
+			senderKeyRef: keyRef,
+			content: 'kept in the room',
+		};
+		writer.ws.send(
+			JSON.stringify({
+				type: 'message',
+				message: {...message, signature: await signRoomMessage(message, keySet.signing.privateKey)},
+			}),
+		);
+		await writer.until(() => writer.frames.some((f) => f.type === 'message'));
+		const reader = await open();
+		await reader.until(() => reader.frames.some((f) => f.type === 'history'));
+		const page = reader.frames.find((f) => f.type === 'history');
+		expect(page?.type === 'history' && page.messages.map((m) => [m.seq, m.content])).toEqual([[1, 'kept in the room']]);
+		writer.ws.close(1000, 'done');
+		reader.ws.close(1000, 'done');
 	});
 });
 

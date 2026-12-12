@@ -120,7 +120,9 @@ describe("the room store's heartbeat", () => {
 		sockets[0].emit('open');
 		await vi.advanceTimersByTimeAsync(5000);
 		expect(sockets[0].sent).toEqual([HEARTBEAT_PING]);
-		sockets[0].emit('message', { data: JSON.stringify({ challenge: 'c', id: 'i' }) });
+		sockets[0].emit('message', {
+			data: JSON.stringify({ type: 'challenge', challenge: 'c', id: 'i' })
+		});
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(sockets[0].closed).toBeUndefined();
 		await vi.advanceTimersByTimeAsync(3000 + 2000);

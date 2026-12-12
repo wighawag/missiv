@@ -15,6 +15,7 @@ const TABLES = [
 	'InboxSettings',
 	'RequestSignatures',
 	'Blocks',
+	'RoomMessages',
 	'Messages',
 	'Inbox',
 	// 0001_v0_6's, dropped by 0002 (kept here for a database that stopped between them)

@@ -58,7 +58,7 @@ describe('migration 0006_member_handles on a database made before it', () => {
 			.bind(USER, DOMAIN, NAMESPACE, `${OTHER_USER}${USER}`)
 			.all();
 
-		expect(await migrate(db)).toEqual(['0006_member_handles']);
+		expect(await migrate(db)).toEqual(['0006_member_handles', '0007_room_messages']);
 		// applied once: a second start has nothing to do
 		expect(await migrate(db)).toEqual([]);
 

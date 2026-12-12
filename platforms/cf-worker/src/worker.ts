@@ -14,6 +14,7 @@ import {
 	Env,
 	ServerObject,
 	type KeyDirectoryCache,
+	type RoomHistory,
 } from '@missiv/server';
 import {upgradeWebSocket} from 'hono/cloudflare-workers';
 import {HEARTBEAT_PING, HEARTBEAT_PONG} from '@missiv/common';
@@ -23,6 +24,7 @@ import {Context} from 'hono';
 import {CloudflareWorkerEnv} from './env.js';
 import type {RemoteSQL} from 'remote-sql';
 import {createCloudflareStores, createLiveInboxRouter} from './stores/index.js';
+import {DurableObjectRoomHistory} from './rooms.js';
 
 // the Durable Objects of direct messaging (ADR-0005): conversations and inboxes
 export {ServerObjectConversation, ServerObjectInbox} from './stores/index.js';
@@ -99,17 +101,46 @@ export class ServerObjectRateLimiter extends RateLimiter<CloudflareWorkerEnv> {
 	}
 }
 
-// for each ServerObject we need a class that do the following:
-export class ServerObjectRoom extends Room<CloudflareWorkerEnv> {
+/**
+ * A room on Cloudflare: a SQLite-backed Durable Object (ADR-0009), its history
+ * in its own SQLite (`DurableObjectRoomHistory`), its admission sweep its
+ * alarm, its sockets hibernatable (each session, and the room, in the socket's
+ * attachment). A new class: a key-value object cannot become a SQLite one, so
+ * the rooms of `ServerObjectRoom` were left behind (wrangler migration v4).
+ */
+export class ServerObjectRoomSQL extends Room<CloudflareWorkerEnv> {
 	state: DurableObjectState;
+	private history: RoomHistory;
 
 	constructor(state: DurableObjectState, env: CloudflareWorkerEnv) {
 		super(env);
 		this.state = state;
+		this.history = new DurableObjectRoomHistory(state.storage.sql);
 		// the heartbeat (`@missiv/common`'s heartbeat.ts), answered by the runtime without
 		// waking this object or billing its duration
 		state.setWebSocketAutoResponse(new WebSocketRequestResponsePair(HEARTBEAT_PING, HEARTBEAT_PONG));
 		this.instantiate();
+	}
+
+	getRoomHistory(): RoomHistory {
+		return this.history;
+	}
+
+	scheduleSweep(at: number | undefined) {
+		const storage = this.state.storage;
+		(at === undefined ? storage.deleteAlarm() : storage.setAlarm(at)).catch((err) =>
+			console.error(`room: scheduling the admission sweep failed`, err),
+		);
+	}
+
+	/** the admission sweep (ADR-0009); never throws, so the runtime does not retry it on its own */
+	async alarm(): Promise<void> {
+		try {
+			await this.sweepAdmissions();
+		} catch (err) {
+			console.error(`room: the admission sweep failed`, err);
+			this.planSweep();
+		}
 	}
 
 	getDB(env: Env): RemoteSQL {

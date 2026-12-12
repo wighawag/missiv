@@ -117,7 +117,9 @@ describe("the live inbox's sockets on Node.js and Bun", () => {
 
 describe('the rooms held in process', () => {
 	async function open() {
-		const rooms = createInProcessRooms({getDB: () => ({}) as RemoteSQL});
+		// a database with no history: the room reads its newest page on opening
+		const statement = {bind: () => statement, all: async () => ({results: []})};
+		const rooms = createInProcessRooms({getDB: () => ({prepare: () => statement}) as unknown as RemoteSQL});
 		const room = rooms.getRoom({}, '@heartbeat.test');
 		expect(room.prepareConnection(new Request('http://localhost/api/public/room/@heartbeat.test/ws'))).toBeUndefined();
 		const ws = fakeSocket() as unknown as WebSocket & FakeSocket;

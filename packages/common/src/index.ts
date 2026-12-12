@@ -513,23 +513,8 @@ export function membersOfConversationID(conversationID: string): [Member, Member
 }
 
 // ------------------------------------------------------------------------------------------------
-// rooms (WebSocket messages)
+// origins (rooms' messages and frames: `room.ts`)
 // ------------------------------------------------------------------------------------------------
-
-export type ClientMessageType =
-	// the login: `signature` is delegated-identity's Ed25519 request signature over
-	// the challenge (method GET, the room's path, the server's origin), by the
-	// signing key of the account's current key set in the room's domain
-	// a message: attributed by the server to the session's account, not signed (rooms
-	// are unencrypted and server-relayed, ADR-0002)
-	{address: `0x${string}`; signature: string} | {message: string} | {logout: true};
-
-export type ServerMessageType =
-	| {challenge: string; id: string}
-	| {joined: `0x${string}`; id: string; publicKey: `0x${string}`}
-	| {message: string; from: `0x${string}`; timestamp: number}
-	| {quit: string; id: string}
-	| {error: string; code?: ErrorCode};
 
 /** Whether `appOrigin` is an origin whose host is `domain` (or is `domain` itself). */
 export function isOriginOfDomain(appOrigin: string, domain: string): boolean {
@@ -591,6 +576,27 @@ export {
 } from './message.js';
 
 export {newULID, ulidAt, ulidTime} from './ids.js';
+
+export {
+	MAX_ROOM_CONTENT_LENGTH,
+	MAX_ROOM_HISTORY_PAGE,
+	ROOM_JOIN_PAGE,
+	RoomNameSchema,
+	RoomMessageToSignSchema,
+	RoomMessageToSendSchema,
+	RoomMessageSchema,
+	RoomClientFrameSchema,
+	domainOfRoom,
+	roomMessageSigningPayload,
+	signRoomMessage,
+	verifyRoomMessage,
+	type RoomMessageToSign,
+	type RoomMessageToSend,
+	type RoomMessage,
+	type RoomClientFrame,
+	type RoomServerFrame,
+	type RoomMember,
+} from './room.js';
 
 export {
 	MAX_HANDLE_LENGTH,

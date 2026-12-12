@@ -10,6 +10,7 @@ import {Room} from './Room.js';
 import type {ServerObject, ServerObjectId, ServerObjectStorage} from './types.js';
 import {HEARTBEAT_CLOSE_TIMEOUT, HEARTBEAT_TIMEOUT_REASON} from '@missiv/common';
 import {watchIdle, type IdleWatch} from './heartbeat.js';
+import {SQLRoomHistory, type RoomHistory} from './rooms/history.js';
 
 /** The ServerObjectStorage of a Durable Object, as an insertion-ordered Map (keys are written in time order). */
 export class InMemoryObjectStorage implements ServerObjectStorage {
@@ -75,9 +76,6 @@ export class InMemoryObjectStorage implements ServerObjectStorage {
 	}
 }
 
-/** How many messages a room keeps in memory: the 100 its new sessions are sent, with room to spare. */
-export const ROOM_HISTORY = 200;
-
 /**
  * A room held in process: its sockets are whatever the platform's WebSocket
  * server hands over. A socket that sent nothing (not even its heartbeat `ping`)
@@ -85,15 +83,42 @@ export const ROOM_HISTORY = 200;
  * ends at once.
  */
 export class InMemoryRoom<CustomEnv extends Env> extends Room<CustomEnv> {
-	private storage = new InMemoryObjectStorage(ROOM_HISTORY);
+	private storage = new InMemoryObjectStorage();
 	private sockets = new Map<WebSocket, IdleWatch>();
+	private history: RoomHistory;
+	private sweep?: ReturnType<typeof setTimeout>;
 
 	constructor(
 		env: CustomEnv,
 		private services: {getDB(env: CustomEnv): RemoteSQL; getRateLimiter(env: CustomEnv, name: string): ServerObject},
 	) {
 		super(env);
+		// the room's history in the process's SQL database (ADR-0009), so it survives a restart
+		this.history = new SQLRoomHistory(services.getDB(env));
 		this.instantiate();
+	}
+
+	getRoomHistory(): RoomHistory {
+		return this.history;
+	}
+
+	/** the admission sweep on a timer, which does not keep the process alive */
+	scheduleSweep(at: number | undefined) {
+		if (this.sweep) {
+			clearTimeout(this.sweep);
+			this.sweep = undefined;
+		}
+		if (at === undefined) {
+			return;
+		}
+		this.sweep = setTimeout(
+			() => {
+				this.sweep = undefined;
+				this.sweepAdmissions().catch((err) => console.error(`room: the admission sweep failed`, err));
+			},
+			Math.max(0, at - Date.now()),
+		);
+		(this.sweep as {unref?: () => void}).unref?.();
 	}
 
 	getDB(): RemoteSQL {

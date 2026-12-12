@@ -51,6 +51,16 @@ export type Env = {
 	 * instances behind one load balancer, which have no bus between their sockets
 	 */
 	INBOX_TRANSPORTS?: string;
+	/** how many messages each room keeps (ADR-0009; default 10000, `0` keeps every one), pruned on write */
+	ROOM_HISTORY_LIMIT?: string;
+	/**
+	 * how long, in seconds, a contract-gated room's admission of a session holds
+	 * before it is checked again (ADR-0009; default 60): before a send once
+	 * older, and by the room's sweep
+	 */
+	ROOM_ADMISSION_TTL_SECONDS?: string;
+	/** the longest room message, in characters (ADR-0009; default 1024, at most 16384) */
+	ROOM_MESSAGE_MAX_LENGTH?: string;
 	/**
 	 * the identity chain of each app domain (ADR-0007), where an ownership proof
 	 * whose account is a contract (a Safe, a post-quantum account) is checked by

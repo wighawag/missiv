@@ -48,12 +48,21 @@
 			{#if $room.step === 'Connecting'}
 				<p class="loading">connecting..</p>
 			{:else}
+				{#if $room.hasOlder}
+					<button class="btn-older" onclick={() => room.loadOlder()} disabled={$room.loadingOlder}
+						>older messages</button
+					>
+				{/if}
 				{#each $room.messages as message}
 					<p class="message">
 						<button class="btn-blockie" onclick={() => showProfile?.({ address: message.from })}
 							><ImgBlockie address={message.from} style="width: 24px; height: 24px;" /></button
 						>
-						{message.message}
+						{#if message.error}
+							<span class="failed">({message.error.message})</span>
+						{:else}
+							{message.content}
+						{/if}
 						{#if message.pending}
 							<span class="spinner">⟳</span>
 						{:else if message.failed}

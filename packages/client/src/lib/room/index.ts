@@ -5,30 +5,55 @@ import {
 	HEARTBEAT_CLOSE_TIMEOUT,
 	HEARTBEAT_PONG,
 	HEARTBEAT_TIMEOUT_REASON,
+	domainOfRoom,
+	newULID,
 	serverOriginOf,
-	type ClientMessageType,
-	type ServerMessageType
+	signRoomMessage,
+	ulidAt,
+	type RoomClientFrame,
+	type RoomMessage,
+	type RoomMessageToSend,
+	type RoomServerFrame
 } from '@missiv/common';
-import { toPrivateKey } from '$lib/API.js';
+import { API, toPrivateKey, type FetchFunction } from '$lib/API.js';
 import { startHeartbeat, type Heartbeat } from '$lib/utils/heartbeat.js';
+import { keyRefOf, openRoomMessage, publicKeySetOf } from '$lib/messages.js';
+import type { HandleResolver, HandleStatus } from '$lib/handles.js';
 
 /**
- * A room message. Rooms are unencrypted and relayed by the server, which
- * attributes each message to the session that sent it (`from`): no per-message
- * signature. A message of ours is `pending` until the room echoes it, or
- * `failed` with the room's error.
+ * A room message (ADR-0009), signed by its sender and checked here, each on its
+ * own: its `content`, or `error` (`unverified`: not signed by its sender's key
+ * set). Content is in clear (a room is gated, not encrypted). A message of
+ * ours is `pending` until the room relays it back (by messageID), or `failed`
+ * with the room's error.
  */
 export type ChatMessage = {
+	messageID: string;
+	/** the sender's account */
 	from: string;
-	message: string;
+	/** the sender's handle ('' for none, ADR-0008) */
+	handle: string;
+	content?: string;
+	error?: { code: 'unverified'; message: string };
+	/** the app's handle resolver's verdict on `handle` (a message with one) */
+	senderHandleStatus?: HandleStatus;
+	/** its place in the room, and the server's time (absent while pending) */
+	seq?: number;
 	timestamp?: number;
 	pending?: boolean;
 	failed?: StoreError;
 };
-/** A session in the room; one account may have several (tabs, devices). */
-export type ChatUser = { address: string; id: string };
+/** A session in the room, as a member (an account as a handle); one account may have several (tabs, devices, handles). */
+export type ChatUser = { address: string; handle: string; id: string };
 
-type Connected = { messages: ChatMessage[]; users: ChatUser[] };
+type Connected = {
+	/** in seq order, oldest first; ours still pending last */
+	messages: ChatMessage[];
+	users: ChatUser[];
+	/** older messages remain in the room's history (`loadOlder`) */
+	hasOlder: boolean;
+	loadingOlder?: boolean;
+};
 
 export type Room = {
 	// the last error, in any step: a disconnection, a refused login, a refused message
@@ -39,7 +64,7 @@ export type Room = {
 			step: 'Connecting';
 			address: string | undefined;
 	  }
-	// connected with no registered account: messages can be read, not sent
+	// connected with no registered account: messages can be read (a public room), not sent
 	| ({ step: 'Connected'; address: undefined; loginStatus: 'NoAccount' } & Connected)
 	// connected, not logged in; `session` once the room sent its challenge
 	| ({
@@ -49,7 +74,7 @@ export type Room = {
 			session?: { id: string; challenge: string };
 			loggingIn?: boolean;
 	  } & Connected)
-	// logged in: messages sent are the account's
+	// logged in: messages sent are the member's (the account as `handle`)
 	| ({
 			step: 'Connected';
 			address: string;
@@ -69,18 +94,39 @@ export type RoomSocket = {
 
 const MAX_RECONNECT_DELAY_MS = 30_000;
 
+/** The room name a room socket's URL names (`.../room/<name>/ws`). */
+function roomNameOf(url: string): string {
+	const segments = new URL(url).pathname.split('/');
+	return decodeURIComponent(segments[segments.length - 2] ?? '');
+}
+
 /**
  * A room: one socket while subscribed, for the registration's current account
- * (another account gets a new socket, so a fresh challenge). A lost socket is
- * reconnected, with a fresh challenge and a new login; every error the room
- * sends is shown. An open socket sends a heartbeat `ping` every
- * `heartbeatIntervalMs` (default 30 s); when no frame arrives within
+ * (another account gets a new socket, so a fresh challenge), logged in as
+ * `handle` ('' by default: the account itself; a contract-gated room whose
+ * call names `(handle)` admits a 32-byte handle, 64 hex characters). On
+ * opening (a gated room: once admitted) the room sends its newest page;
+ * `loadOlder()` asks for the page before the oldest shown. Each message is
+ * checked on its own (`openRoomMessage`: the sender's key set by keyRef
+ * through `getKeySet` at `endpoint`, its signature, and with `handles` its
+ * sender handle). A lost socket is reconnected, with a fresh challenge and a
+ * new login; every error the room sends is shown, and a member the contract
+ * stops admitting is logged out. An open socket sends a heartbeat `ping`
+ * every `heartbeatIntervalMs` (default 30 s); when no frame arrives within
  * `heartbeatTimeoutMs` (default 10 s) of one, the socket is given up (closed
  * `heartbeat-timeout`) and reconnected as a lost one.
  */
 export function openRoom(params: {
 	url: string;
 	registration: MissivRegistrationStore;
+	/** the account's handle in this room (default '') */
+	handle?: string;
+	/** the app's truth of who holds a handle, for the messages' `senderHandleStatus` */
+	handles?: HandleResolver;
+	/** where key sets are read (`getKeySet`); by default the room URL's origin */
+	endpoint?: string;
+	/** the fetch the API calls go through (the in-process server in tests) */
+	fetch?: FetchFunction;
 	autoLogin?: boolean;
 	/** how a socket is made (default: `new WebSocket(url)`) */
 	createWebSocket?: (url: string) => RoomSocket;
@@ -94,13 +140,21 @@ export function openRoom(params: {
 	const createWebSocket =
 		params.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as RoomSocket);
 	const baseDelay = params.reconnectDelayMs ?? 1000;
+	const api = new API(
+		params.endpoint ?? serverOriginOf(params.url),
+		params.fetch ? { fetch: params.fetch } : undefined
+	);
+	const roomName = roomNameOf(params.url);
+	const domain = domainOfRoom(roomName);
+	const handle = params.handle ?? '';
 
 	/** the current run's actions, while subscribed */
 	let current:
 		| {
 				login(): Promise<void>;
 				logout(): void;
-				send(message: string): void;
+				send(content: string): Promise<void>;
+				loadOlder(): void;
 				forceClose(): void;
 		  }
 		| undefined;
@@ -112,10 +166,7 @@ export function openRoom(params: {
 		run(registration, ctx) {
 			const account =
 				registration.step === 'Registered'
-					? {
-							address: registration.address,
-							privateKey: registration.keySet.signing.privateKey
-						}
+					? { address: registration.address, keySet: registration.keySet }
 					: undefined;
 			const address = account?.address;
 			let websocket: RoomSocket | undefined;
@@ -123,11 +174,84 @@ export function openRoom(params: {
 			let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 			let heartbeat: Heartbeat | undefined;
 			let failures = 0;
+			/** this socket's messages, opened, by seq; ours not yet relayed, in order */
+			let shown = new Map<number, ChatMessage>();
+			let pending: ChatMessage[] = [];
+			/** the composed messages awaiting their relay, by messageID (a `stale` refusal composes again) */
+			let outgoing = new Map<string, RoomMessageToSend>();
+			let hasOlder = false;
+			let oldestAsked: number | undefined;
+			/** each socket's messages opened in their arrival order per socket, so a stale one never lands */
+			let generation = 0;
 
 			const withoutSession = (users: ChatUser[], id: string) => users.filter((u) => u.id !== id);
 
+			function connected() {
+				const room = ctx.get();
+				return room.step === 'Connected' ? room : undefined;
+			}
+
+			/** the messages to show: the opened ones in seq order, then ours pending */
+			function publish(extra: Partial<Connected> & { error?: StoreError } = {}) {
+				const room = connected();
+				if (!room || !ctx.active) return;
+				const messages = [...shown.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+				ctx.set({ ...room, messages: [...messages, ...pending], hasOlder, ...extra } as Room);
+			}
+
+			/** open received messages (each on its own), then show them; ours leave the pending list */
+			async function receive(messages: RoomMessage[]) {
+				const run = generation;
+				const opened = await Promise.allSettled(
+					messages.map((message) =>
+						openRoomMessage(message, api, params.registration.identity, params.handles)
+					)
+				);
+				if (run !== generation || !ctx.active) return;
+				opened.forEach((result, i) => {
+					const message = messages[i];
+					const chat: ChatMessage = {
+						messageID: message.messageID,
+						from: message.sender,
+						handle: message.senderHandle,
+						seq: message.seq,
+						timestamp: message.serverTimestamp,
+						...(result.status === 'fulfilled'
+							? result.value.error
+								? { error: result.value.error }
+								: {
+										content: result.value.content,
+										...(result.value.senderHandleStatus
+											? { senderHandleStatus: result.value.senderHandleStatus }
+											: {})
+									}
+							: { error: { code: 'unverified', message: 'this message could not be checked' } })
+					};
+					shown.set(message.seq, chat);
+					pending = pending.filter((p) => p.messageID !== message.messageID);
+					outgoing.delete(message.messageID);
+				});
+				const failure = opened.find((result) => result.status === 'rejected');
+				publish(
+					failure?.status === 'rejected'
+						? {
+								error: {
+									message: 'failed to check a room message',
+									cause: failure.reason
+								}
+							}
+						: {}
+				);
+			}
+
 			function onOpen() {
 				failures = 0;
+				generation++;
+				shown = new Map();
+				pending = [];
+				outgoing = new Map();
+				hasOlder = false;
+				oldestAsked = undefined;
 				const ws = websocket;
 				heartbeat?.stop();
 				heartbeat = ws
@@ -145,13 +269,21 @@ export function openRoom(params: {
 					: undefined;
 				ctx.set(
 					address
-						? { step: 'Connected', loginStatus: 'LoggedOut', address, messages: [], users: [] }
+						? {
+								step: 'Connected',
+								loginStatus: 'LoggedOut',
+								address,
+								messages: [],
+								users: [],
+								hasOlder: false
+							}
 						: {
 								step: 'Connected',
 								loginStatus: 'NoAccount',
 								address: undefined,
 								messages: [],
-								users: []
+								users: [],
+								hasOlder: false
 							}
 				);
 			}
@@ -168,91 +300,107 @@ export function openRoom(params: {
 			function onMessage(event: { data: string }) {
 				heartbeat?.received();
 				if (event.data === HEARTBEAT_PONG) return;
-				let msg: ServerMessageType;
+				let frame: RoomServerFrame;
 				try {
-					msg = JSON.parse(event.data);
+					frame = JSON.parse(event.data);
 				} catch {
 					return;
 				}
-				const room = ctx.get();
-				if (room.step !== 'Connected') return;
-				if ('challenge' in msg) {
-					session = { challenge: msg.challenge, id: msg.id };
-					if (room.loginStatus === 'LoggedOut') {
-						ctx.set({ ...room, session, loggingIn: false });
-						if (params.autoLogin) login().catch(() => {});
-					}
-				} else if ('message' in msg) {
-					const messages = [...room.messages];
-					// the room relays one socket's messages in order: our oldest pending one with this text is this
-					const index =
-						msg.from === address
-							? messages.findIndex(
-									(m) => m.pending && m.from === address && m.message === msg.message
-								)
-							: -1;
-					const received: ChatMessage = {
-						from: msg.from,
-						message: msg.message,
-						timestamp: msg.timestamp
-					};
-					if (index >= 0) {
-						messages.splice(index, 1);
-					}
-					// pending messages stay last
-					const firstPending = messages.findIndex((m) => m.pending);
-					messages.splice(firstPending >= 0 ? firstPending : messages.length, 0, received);
-					ctx.set({ ...room, messages });
-				} else if ('joined' in msg) {
-					const users = [
-						...withoutSession(room.users, msg.id),
-						{ address: msg.joined, id: msg.id }
-					];
-					if (
-						room.loginStatus === 'LoggedOut' &&
-						session &&
-						msg.id === session.id &&
-						msg.joined === address
-					) {
-						ctx.set({
-							...room,
-							loginStatus: 'LoggedIn',
-							address,
-							session,
-							users,
-							error: undefined
-						});
-					} else {
-						ctx.set({ ...room, users });
-					}
-				} else if ('quit' in msg) {
-					const users = withoutSession(room.users, msg.id);
-					if (room.loginStatus === 'LoggedIn' && msg.id === room.session.id) {
-						ctx.set({
-							...room,
-							loginStatus: 'LoggedOut',
-							session: room.session,
-							users,
-							loggingIn: false
-						});
-					} else {
-						ctx.set({ ...room, users });
-					}
-				} else if ('error' in msg) {
-					const error: StoreError = { message: msg.error, code: msg.code };
-					if (room.loginStatus === 'LoggedOut' && room.loggingIn) {
-						// the login was refused
-						ctx.set({ ...room, loggingIn: false, error });
+				const room = connected();
+				if (!room) return;
+				switch (frame.type) {
+					case 'challenge': {
+						session = { challenge: frame.challenge, id: frame.id };
+						if (room.loginStatus === 'LoggedOut') {
+							ctx.set({ ...room, session, loggingIn: false });
+							if (params.autoLogin) login().catch(() => {});
+						}
 						return;
 					}
-					// a refused message: our oldest pending one
-					const messages = [...room.messages];
-					const index = messages.findIndex((m) => m.pending);
-					if (index >= 0) {
-						messages[index] = { ...messages[index], pending: false, failed: error };
+					case 'history': {
+						// the newest page (no `before`), or the page `loadOlder` asked for
+						if (frame.before === undefined || frame.before === oldestAsked) {
+							hasOlder = frame.hasMore;
+							oldestAsked = undefined;
+						}
+						publish({ loadingOlder: false });
+						receive(frame.messages).catch(() => {});
+						return;
 					}
-					ctx.set({ ...room, messages, error });
+					case 'message': {
+						receive([frame.message]).catch(() => {});
+						return;
+					}
+					case 'joined': {
+						const users = [
+							...withoutSession(room.users, frame.id),
+							{ address: frame.address, handle: frame.handle, id: frame.id }
+						];
+						if (
+							room.loginStatus === 'LoggedOut' &&
+							session &&
+							frame.id === session.id &&
+							frame.address === address
+						) {
+							ctx.set({
+								...room,
+								loginStatus: 'LoggedIn',
+								address,
+								session,
+								users,
+								error: undefined
+							});
+						} else {
+							ctx.set({ ...room, users });
+						}
+						return;
+					}
+					case 'quit': {
+						const users = withoutSession(room.users, frame.id);
+						if (room.loginStatus === 'LoggedIn' && frame.id === room.session.id) {
+							// a logout, or a demotion by the room's contract (its error came first)
+							ctx.set({
+								...room,
+								loginStatus: 'LoggedOut',
+								session: room.session,
+								users,
+								loggingIn: false
+							});
+						} else {
+							ctx.set({ ...room, users });
+						}
+						return;
+					}
+					case 'error': {
+						const error: StoreError = { message: frame.error, code: frame.code };
+						if (frame.messageID !== undefined) {
+							refused(frame.messageID, error, frame.details);
+							return;
+						}
+						if (room.loginStatus === 'LoggedOut' && room.loggingIn) {
+							// the login was refused
+							ctx.set({ ...room, loggingIn: false, error });
+							return;
+						}
+						ctx.set({ ...room, loadingOlder: false, error });
+						return;
+					}
 				}
+			}
+
+			/** our message `messageID` refused: composed again once under the server's time when `stale`, else failed */
+			function refused(messageID: string, error: StoreError, details: unknown) {
+				const serverTime = (details as { serverTime?: number } | undefined)?.serverTime;
+				const composed = outgoing.get(messageID);
+				outgoing.delete(messageID);
+				if (error.code === 'stale' && serverTime && composed) {
+					resend(composed, ulidAt(serverTime), messageID).catch(() => {});
+					return;
+				}
+				pending = pending.map((p) =>
+					p.messageID === messageID ? { ...p, pending: false, failed: error } : p
+				);
+				publish({ error });
 			}
 
 			function detach() {
@@ -275,6 +423,10 @@ export function openRoom(params: {
 				ws.addEventListener('open', onOpen);
 				ws.addEventListener('close', onClose);
 				ws.addEventListener('message', onMessage);
+			}
+
+			function sendFrame(frame: RoomClientFrame) {
+				websocket?.send(JSON.stringify(frame));
 			}
 
 			async function login() {
@@ -302,11 +454,10 @@ export function openRoom(params: {
 						path: new URL(params.url).pathname,
 						body: challenge.challenge
 					},
-					toPrivateKey(account.privateKey)
+					toPrivateKey(account.keySet.signing.privateKey)
 				);
 				if (ws !== websocket || !ctx.active) return;
-				const msg: ClientMessageType = { address: account.address, signature };
-				ws.send(JSON.stringify(msg));
+				sendFrame({ type: 'login', address: account.address as `0x${string}`, handle, signature });
 			}
 
 			function logout() {
@@ -315,11 +466,28 @@ export function openRoom(params: {
 					throw new Error(`not logged in`);
 				}
 				ctx.set({ ...room, loggingOut: true });
-				const msg: ClientMessageType = { logout: true };
-				websocket.send(JSON.stringify(msg));
+				sendFrame({ type: 'logout' });
 			}
 
-			function send(message: string) {
+			/** compose (sign) and send `content` under `messageID`; `replacing` the pending message it composes again */
+			async function resend(composed: RoomMessageToSend, messageID: string, replacing?: string) {
+				if (!account) return;
+				const { signature: _, ...unsigned } = composed;
+				const message = { ...unsigned, messageID };
+				const signed = {
+					...message,
+					signature: await signRoomMessage(message, account.keySet.signing.privateKey)
+				};
+				if (!ctx.active) return;
+				if (replacing) {
+					pending = pending.map((p) => (p.messageID === replacing ? { ...p, messageID } : p));
+				}
+				outgoing.set(messageID, signed);
+				publish();
+				sendFrame({ type: 'message', message: signed });
+			}
+
+			async function send(content: string) {
 				const room = ctx.get();
 				if (
 					!account ||
@@ -329,21 +497,36 @@ export function openRoom(params: {
 				) {
 					throw new Error(`not logged in`);
 				}
-				ctx.set({
-					...room,
-					error: undefined,
-					messages: [...room.messages, { from: account.address, message, pending: true }]
-				});
-				const msg: ClientMessageType = { message };
-				websocket.send(JSON.stringify(msg));
+				const messageID = newULID();
+				pending = [
+					...pending,
+					{ messageID, from: account.address, handle, content, pending: true }
+				];
+				publish({ error: undefined });
+				const composed: RoomMessageToSend = {
+					domain,
+					room: roomName,
+					messageID,
+					sender: account.address.toLowerCase() as `0x${string}`,
+					senderHandle: handle,
+					senderKeyRef: await keyRefOf(publicKeySetOf(account.keySet)),
+					content,
+					signature: '0x'
+				};
+				await resend(composed, messageID);
 			}
 
-			const run = {
-				login,
-				logout,
-				send,
-				forceClose: () => websocket?.close()
-			};
+			function loadOlder() {
+				const room = connected();
+				if (!room || !hasOlder || room.loadingOlder) return;
+				const oldest = Math.min(...[...shown.keys()]);
+				if (!Number.isFinite(oldest)) return;
+				oldestAsked = oldest;
+				ctx.set({ ...room, loadingOlder: true });
+				sendFrame({ type: 'history', before: oldest });
+			}
+
+			const run = { login, logout, send, loadOlder, forceClose: () => websocket?.close() };
 			current = run;
 			connect();
 			return () => {
@@ -365,10 +548,12 @@ export function openRoom(params: {
 
 	return {
 		subscribe: store.subscribe,
-		/** send a message; it is `pending` until the room echoes it, `failed` with the room's error otherwise */
-		async sendMessage(message: string) {
-			requireRun().send(message);
+		/** send a message, signed; it is `pending` until the room relays it, `failed` with the room's error otherwise */
+		async sendMessage(content: string) {
+			await requireRun().send(content);
 		},
+		/** ask for the page of history before the oldest message shown (no-op without `hasOlder`, or while one is asked) */
+		loadOlder: () => requireRun().loadOlder(),
 		login: () => requireRun().login(),
 		logout: () => requireRun().logout(),
 		/** close the socket as a network failure would (the room reconnects) */

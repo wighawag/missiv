@@ -1,8 +1,8 @@
-// Rooms over a WebSocket, unchanged since 0.5 (spec `scalable-rooms` will change
-// them): a socket logged in by the user's Ed25519 request signature over the
-// socket's challenge, then room messages attributed by the server to it.
-import {serverOriginOf, type ServerMessageType} from '@missiv/common';
-import {signRequest} from 'delegated-identity';
+// Rooms over a WebSocket (ADR-0009): a socket logged in by the user's Ed25519
+// request signature over the socket's challenge, then room messages signed by
+// the user's key set, as `@missiv/client`'s room store sends them.
+import {domainOfRoom, newULID, serverOriginOf, signRoomMessage, type RoomServerFrame} from '@missiv/common';
+import {keySetRef, signRequest} from 'delegated-identity';
 import WebSocket from 'ws';
 import type {TestUser} from '../../../client-server/test/setup.js';
 import type {LoadUser, RoomConnection, Target} from './types.js';
@@ -23,31 +23,49 @@ export async function joinRoom(
 		ws.on('close', () => reject(new Error(`room socket closed before login`)));
 		ws.on('message', async (raw) => {
 			const receivedAt = performance.now();
-			const msg = JSON.parse(raw.toString()) as ServerMessageType;
-			if ('challenge' in msg) {
+			const raw_ = raw.toString();
+			if (raw_ === 'pong') return;
+			const msg = JSON.parse(raw_) as RoomServerFrame;
+			if (msg.type === 'challenge') {
 				const signature = await signRequest(
 					{serverOrigin: serverOriginOf(wsURL), method: 'GET', path: new URL(wsURL).pathname, body: msg.challenge},
 					user.keySet.signing.privateKey,
 				);
-				ws.send(JSON.stringify({address: user.address, signature}));
-			} else if ('joined' in msg) {
-				if (msg.joined === user.address) {
+				ws.send(JSON.stringify({type: 'login', address: user.address, signature}));
+			} else if (msg.type === 'joined') {
+				if (msg.address === user.address) {
 					resolve();
 				}
-			} else if ('error' in msg) {
-				const code = (msg as {code?: string}).code || 'error';
+			} else if (msg.type === 'error') {
+				const code = msg.code || 'error';
 				errorListeners.forEach((l) => l(code));
 				reject(new Error(`room refused the login: ${msg.error}`));
-			} else if ('message' in msg) {
-				messageListeners.forEach((l) => l(msg.message, receivedAt));
+			} else if (msg.type === 'message') {
+				messageListeners.forEach((l) => l(msg.message.content, receivedAt));
 			}
 		});
 	});
 	await loggedIn;
 
+	const senderKeyRef = await keySetRef({
+		signing: {publicKey: user.keySet.signing.publicKey},
+		encryption: {publicKey: user.keySet.encryption.publicKey},
+	});
 	const connection: RoomConnection = {
 		send(text) {
-			ws.send(JSON.stringify({message: text, signature: '0x'}));
+			const message = {
+				domain: domainOfRoom(room),
+				room,
+				messageID: newULID(),
+				sender: user.address,
+				senderHandle: '',
+				senderKeyRef,
+				content: text,
+			};
+			signRoomMessage(message, user.keySet.signing.privateKey).then(
+				(signature) => ws.send(JSON.stringify({type: 'message', message: {...message, signature}})),
+				(err) => errorListeners.forEach((l) => l(`sign: ${err}`)),
+			);
 		},
 		onMessage(listener) {
 			messageListeners.push(listener);

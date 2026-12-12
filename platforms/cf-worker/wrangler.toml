@@ -24,7 +24,7 @@ migrations_dir = "../../packages/server/src/schema/migrations"
 
 [durable_objects]
 bindings = [
-  { name = "ROOMS", class_name = "ServerObjectRoom" },
+  { name = "ROOMS", class_name = "ServerObjectRoomSQL" },
   { name = "LIMITERS", class_name = "ServerObjectRateLimiter" },
   { name = "CONVERSATIONS", class_name = "ServerObjectConversation" },
   { name = "INBOXES", class_name = "ServerObjectInbox" }
@@ -42,6 +42,13 @@ new_classes = ["ServerObjectRateLimiter"]
 [[migrations]]
 tag = "v3"
 new_sqlite_classes = ["ServerObjectConversation", "ServerObjectInbox"]
+
+# rooms on SQLite (ADR-0009): a new class, since a key-value object cannot become a SQLite one;
+# the old rooms (and their history) are deleted
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["ServerObjectRoomSQL"]
+deleted_classes = ["ServerObjectRoom"]
 
 #[[migrations]]
 #tag = "v1"

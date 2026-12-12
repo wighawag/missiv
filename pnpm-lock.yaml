@@ -271,6 +271,9 @@ importers:
       '@cloudflare/workers-types':
         specifier: ^4.20250319.0
         version: 4.20250319.0
+      delegated-identity:
+        specifier: ^0.3.3
+        version: 0.3.3
       prettier:
         specifier: ^3.5.3
         version: 3.5.3
