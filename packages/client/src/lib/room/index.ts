@@ -216,8 +216,10 @@ export function openRoom(params: {
 				if (options.newest) {
 					// the newest page (on opening, or on an admission after a demotion): what was shown below it goes,
 					// so `loadOlder` pages back from it with no gap; a live message above it (opened first) stays
-					const floor = messages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
-					for (const seq of [...shown.keys()]) if (seq < floor) shown.delete(seq);
+					// (an empty page keeps all: the room had nothing when it was read, so all shown came later)
+					const floor = messages[0]?.seq;
+					if (floor !== undefined)
+						for (const seq of [...shown.keys()]) if (seq < floor) shown.delete(seq);
 				}
 				opened.forEach((result, i) => {
 					const message = messages[i];
