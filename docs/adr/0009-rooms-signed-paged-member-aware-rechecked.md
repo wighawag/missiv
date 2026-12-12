@@ -30,4 +30,4 @@ Amends ADR-0001 (contract-gated rooms) and ADR-0002 (rooms are unencrypted), and
 
 - `@missiv/client`'s `openRoom` changes shape: signed messages opened on their own (`content` or `error`), a sender handle's status with the app's resolver, `loadOlder()` and `hasOlder`, a login `handle`. jolly-roger's room panel follows.
 - New configuration: `ROOM_HISTORY_LIMIT`, `ROOM_ADMISSION_TTL_SECONDS`, `ROOM_MESSAGE_MAX_LENGTH`.
-- Cloudflare: a wrangler migration adds the SQLite-backed Room class and removes the old one (its stored history is dropped).
+- Cloudflare: wrangler migration v4 adds the SQLite-backed Room class and v5 deletes the old one (its stored history is dropped), in two deploys: Cloudflare refuses to delete a class that the deployed binding still names, or that the new script does not export.

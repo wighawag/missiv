@@ -43,11 +43,16 @@ new_classes = ["ServerObjectRateLimiter"]
 tag = "v3"
 new_sqlite_classes = ["ServerObjectConversation", "ServerObjectInbox"]
 
-# rooms on SQLite (ADR-0009): a new class, since a key-value object cannot become a SQLite one;
-# the old rooms (and their history) are deleted
+# rooms on SQLite (ADR-0009): a new class, since a key-value object cannot become a SQLite one.
+# Cloudflare refuses to delete a class while the deployed binding still names it, so the old
+# class is deleted by a later migration (v5), deployed after this one
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["ServerObjectRoomSQL"]
+
+# the old rooms (and their history) deleted, once the binding names the new class (deployed after v4)
+[[migrations]]
+tag = "v5"
 deleted_classes = ["ServerObjectRoom"]
 
 #[[migrations]]
