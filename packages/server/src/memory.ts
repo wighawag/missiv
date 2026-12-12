@@ -49,7 +49,7 @@ export class InMemoryObjectStorage implements ServerObjectStorage {
 			this.data.delete(k);
 			this.data.set(k, v);
 		}
-		// a room needs only its recent history: drop the oldest beyond the bound
+		// a bounded storage drops its oldest entries beyond the bound
 		while (this.maxEntries !== undefined && this.data.size > this.maxEntries) {
 			this.data.delete(this.data.keys().next().value as string);
 		}

@@ -172,8 +172,11 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		const db = this.getDB(this.env);
 		this.dbStorage = new SQLKeyDirectory(db);
 
-		// the room's identity, as kept before an eviction (an alarm after one has no request)
-		this.identifier ??= this.recallIdentifier();
+		// the room's identity, as kept before an eviction, for the sockets it still holds (an alarm after an
+		// eviction has no request); with none, the next connection names it afresh
+		if (this.getWebSockets().length > 0) {
+			this.identifier ??= this.recallIdentifier();
+		}
 		const room = this.identifier;
 		this.getWebSockets().forEach((webSocket) => {
 			// The constructor may have been called when waking up from hibernation, so the
@@ -209,6 +212,10 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 	 */
 	prepareConnection(request: Request): Response | undefined {
 		const name = decodeURIComponent(request.url.split('/').slice(-2)[0]);
+		if (this.identifier && this.sessions.size === 0) {
+			// no session holds the room's identity: this connection names it afresh (its origin and path)
+			this.identifier = undefined;
+		}
 		if (!this.identifier) {
 			const parts = name.slice(1).split('!');
 			if (!RoomNameSchema.safeParse(name).success || parts.length > 2 || parts.some((part) => part === '')) {
@@ -648,10 +655,15 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		if (now < this.admissionDue(session)) {
 			return true;
 		}
-		const asked = {address: session.address, handle: session.handle ?? ''};
+		const asked = {address: session.address, handle: session.handle ?? '', admittedAt: session.admittedAt};
 		const admission = await this.admission(session.authorization, asked.address, asked.handle);
-		if (session.address !== asked.address || (session.handle ?? '') !== asked.handle || !session.authorized) {
-			// the session is another member now (or none): this verdict is not about it
+		if (
+			session.address !== asked.address ||
+			(session.handle ?? '') !== asked.handle ||
+			session.admittedAt !== asked.admittedAt ||
+			!session.authorized
+		) {
+			// the session is another member now (or none), or was admitted again meanwhile: this verdict is stale
 			return true;
 		}
 		if (admission === 'admitted') {

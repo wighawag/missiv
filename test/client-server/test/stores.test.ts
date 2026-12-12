@@ -676,6 +676,58 @@ describe('room', () => {
 		stop();
 	});
 
+	it('keeps a live message that opens before the newest page does', async () => {
+		const history = new SQLRoomHistory(h.db);
+		const room = `@${DOMAIN}`;
+		const keyRefA = await keySetRef(publicOf(A.keySet));
+		for (let i = 1; i <= 3; i++) {
+			const message = {
+				domain: DOMAIN,
+				room,
+				messageID: newULID(),
+				sender: A.address,
+				senderHandle: '',
+				senderKeyRef: keyRefA,
+				content: `page ${i}`,
+			};
+			await history.append(
+				room,
+				{...message, signature: await signRoomMessage(message, A.keySet.signing.privateKey)},
+				1000 + i,
+				0,
+			);
+		}
+		const {createWebSocket} = inProcessSockets();
+		// the reader reads A's key set slowly: the page opens after B's live message
+		const slow = (async (input: any, init?: any) => {
+			if (typeof init?.body === 'string' && init.body.includes(keyRefA)) await wait(200);
+			return (h.app.request as any)(input, init);
+		}) as typeof fetch;
+		const reader = openRoom({
+			url: `ws://localhost/api/public/room/@${DOMAIN}/ws`,
+			registration: registrationOf(writable<Account>(accountOf(C))),
+			createWebSocket,
+			reconnectDelayMs: 10,
+			endpoint: SERVER_URL,
+			fetch: slow,
+		});
+		const writer = roomOf(B, createWebSocket);
+		const stops = [hold(reader), hold(writer)];
+		await until(writer, (r) => r.step === 'Connected' && r.loginStatus === 'LoggedIn');
+		await wait(5);
+		await writer.sendMessage('live');
+		await until(reader, (r) => r.step === 'Connected' && r.messages.some((m) => m.content === 'page 1'));
+		await wait(20);
+		const after = get(reader);
+		expect(after.step === 'Connected' && after.messages.map((m) => m.content)).toEqual([
+			'page 1',
+			'page 2',
+			'page 3',
+			'live',
+		]);
+		for (const stop of stops) stop();
+	});
+
 	it('logs in and speaks as a handle: the roster and each message name it, its status by the resolver', async () => {
 		const {createWebSocket} = inProcessSockets();
 		const store = openRoom({
