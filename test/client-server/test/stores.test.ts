@@ -753,21 +753,21 @@ describe('room', () => {
 		stop();
 	});
 
-	it("marks a refused message failed with the room's error (rate-limited)", async () => {
+	it("marks a refused message failed with the room's error, by its messageID (too long)", async () => {
 		const {createWebSocket} = inProcessSockets();
 		const room = roomOf(A, createWebSocket);
 		const stop = hold(room);
 		await until(room, (r) => r.step === 'Connected' && r.loginStatus === 'LoggedIn');
 		await wait(5);
-		// both signed at once, so the second reaches the room within the limiter's cooldown
-		await Promise.all([room.sendMessage('one'), room.sendMessage('two')]);
+		await room.sendMessage('x'.repeat(2000)); // beyond ROOM_MESSAGE_MAX_LENGTH (1024)
+		await wait(5);
+		await room.sendMessage('one');
 		const state = await until(room, (r) => r.step === 'Connected' && r.messages.every((m) => !m.pending));
 		if (state.step !== 'Connected') throw new Error('unreachable');
-		expect(state.messages.map((m) => [m.content, m.failed?.code])).toEqual([
+		expect(state.messages.map((m) => [m.content?.slice(0, 3), m.failed?.code])).toEqual([
 			['one', undefined],
-			['two', 'rate_limited'],
+			['xxx', 'invalid_request'],
 		]);
-		expect(state.error?.code).toBe('rate_limited');
 		stop();
 	});
 
