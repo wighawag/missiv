@@ -11,7 +11,13 @@ import type {ServerOptions} from './types.js';
 
 const A = `0x${'aa'.repeat(20)}` as Address;
 const B = `0x${'bb'.repeat(20)}` as Address;
-const message = {domain: 'test.com', namespace: 'ns', conversationID: `${B}${A}`, messageID: '01J', seq: 1} as Message;
+const message = {
+	domain: 'test.com',
+	namespace: 'ns',
+	conversationID: `${B}.e2,${A}.e1`,
+	messageID: '01J',
+	seq: 1,
+} as Message;
 
 function routed(online: boolean, env: Record<string, string>) {
 	const notified: NewMessageNotification[] = [];
@@ -39,8 +45,13 @@ function routed(online: boolean, env: Record<string, string>) {
 			options,
 			env,
 			stores as Stores,
-			{status: 'appended', message, pushTo: [{address: B, appOrigin: 'https://test.com'}], pendingInboxUpdates: []},
-			{sender: A, recipient: B},
+			{
+				status: 'appended',
+				message,
+				pushTo: [{address: B, handle: 'e2', appOrigin: 'https://test.com'}],
+				pendingInboxUpdates: [],
+			},
+			{sender: {account: A, handle: 'e1'}, recipient: {account: B, handle: 'e2'}},
 		);
 	return {run, notified, asked};
 }
@@ -50,6 +61,8 @@ describe('deliverAppended with a routed live inbox', () => {
 		const {run, notified, asked} = routed(true, {});
 		await run();
 		expect(notified.map((n) => n.recipient)).toEqual([B]);
+		// the handles, for the app to open the right thread (ADR-0008)
+		expect(notified.map((n) => [n.senderHandle, n.recipientHandle])).toEqual([['e1', 'e2']]);
 		expect(asked).toEqual([]);
 	});
 

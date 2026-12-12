@@ -97,10 +97,10 @@
 		<div class="modal-content">
 			{#each $conversationList.conversations as conversation}
 				{#if conversation.members.length === 2}
-					{#each conversation.members.filter((m) => m != $account?.address) as member}
+					{#each conversation.members.filter((m) => m.account !== $account?.address?.toLowerCase()) as member}
 						{#if $account?.address}
-							<button onclick={() => profileShown.show({ address: member })}
-								><ImgBlockie address={member} style="width: 24px; height: 24px;" /></button
+							<button onclick={() => profileShown.show({ address: member.account })}
+								><ImgBlockie address={member.account} style="width: 24px; height: 24px;" /></button
 							>
 						{/if}
 					{/each}

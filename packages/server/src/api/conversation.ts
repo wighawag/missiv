@@ -1,19 +1,40 @@
-import {membersOfConversationID, type Address} from '@missiv/common';
+import {membersOfConversationID, sameMember, type Address, type Member} from '@missiv/common';
 import {MissivError} from '../errors.js';
 
 /**
- * The other member of a 1:1 conversation `account` is in. 1:1 only (ADR-0006):
- * a conversationID of another form (a group's) is refused `invalid_request`
- * until a group scheme exists, and one `account` is not a member of `forbidden`.
- * The members are the conversationID itself, so this reads nothing.
+ * The two members of a 1:1 conversation (ADR-0008), read from its ID: a
+ * conversationID of another form (a group's) is refused `invalid_request`
+ * until a group scheme exists. The members are the conversationID itself, so
+ * this reads nothing.
  */
-export function otherMemberOf(conversationID: string, account: Address): Address {
+export function membersOf(conversationID: string): [Member, Member] {
 	const members = membersOfConversationID(conversationID);
 	if (!members) {
-		throw new MissivError('invalid_request', 'a conversation is between two accounts (conversationIDOf of the two)');
+		throw new MissivError('invalid_request', 'a conversation is between two members (conversationIDOf of the two)');
 	}
-	if (!members.includes(account)) {
+	return members;
+}
+
+/**
+ * The member `member` is in a 1:1 conversation, and the other one: refused
+ * `forbidden` when `member` (its account as its handle) is not one of them.
+ */
+export function otherMemberOf(conversationID: string, member: Member): Member {
+	const [a, b] = membersOf(conversationID);
+	if (sameMember(a, member)) {
+		return b;
+	}
+	if (sameMember(b, member)) {
+		return a;
+	}
+	throw new MissivError('forbidden', 'the account is not a member of this conversation as this handle');
+}
+
+/** Refused `forbidden` unless `account` is the account of a member of the 1:1 conversation (as any handle). */
+export function requireMemberAccount(conversationID: string, account: Address): [Member, Member] {
+	const members = membersOf(conversationID);
+	if (!members.some((member) => member.account === account)) {
 		throw new MissivError('forbidden', 'the account is not a member of this conversation');
 	}
-	return members[0] === account ? members[1] : members[0];
+	return members;
 }

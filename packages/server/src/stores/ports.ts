@@ -14,6 +14,7 @@ import type {
 	ConversationStatus,
 	InboxServerFrame,
 	InboxSettings,
+	Member,
 	ResponseInboxChanges,
 	Message,
 	MessageToSend,
@@ -25,6 +26,13 @@ import type {
 
 /** Where a conversation is: every table, cursor and sequence space is keyed by the triple (ADR-0006). */
 export type ConversationKey = {domain: string; namespace: string; conversationID: string};
+
+/**
+ * What a block names (ADR-0008): a member (`account` as `handle`), or with no
+ * `handle` the whole account, every handle of it. The blocker is always a
+ * whole account (every handle of it).
+ */
+export type BlockTarget = {account: Address; handle?: string};
 
 /**
  * KeyDirectory: domain users, their key sets and the wallets' ownership
@@ -74,29 +82,41 @@ export interface KeyDirectory {
  * retried or reordered update changes nothing.
  */
 export type InboxUpdate = ConversationKey & {
+	/** the account whose row it is */
 	user: Address;
+	/** the handle of the member whose row it is ('' for none): an account has a row per handle (ADR-0008) */
+	handle: string;
 	seq: number;
 	lastMessageAt: number;
 	/**
 	 * the sender's own message: its row becomes (or starts) `accepted`, read up
-	 * to `seq`; the recipient's starts `unaccepted` and keeps its status and
-	 * `lastReadSeq`
+	 * to `seq`; the recipient's starts `unaccepted` (or `accepted`, `accepted`
+	 * below) and keeps its status and `lastReadSeq`
 	 */
 	own: boolean;
+	/**
+	 * the recipient's row starts (or becomes) `accepted`, unread: a message
+	 * between two handles of one account is never a request (ADR-0008)
+	 */
+	accepted?: boolean;
 };
 
 /** What `Inbox.changes` answers: the wire's `ResponseInboxChanges`. */
 export type InboxChanges = ResponseInboxChanges;
 
-/** A recipient a new message is pushed to: registered in the domain, not the sender, not one who blocked them. */
-export type PushRecipient = {address: Address; appOrigin: string};
+/**
+ * A recipient a new message is pushed to: registered in the domain, not the
+ * sender's account, not one who blocked them. `handle`: which of its handles
+ * the message is for.
+ */
+export type PushRecipient = {address: Address; handle: string; appOrigin: string};
 
 export type AppendResult =
 	/** stored under the next seq */
 	| {
 			status: 'appended';
 			message: Message;
-			/** the member it is hidden from (one who blocked the sender), if any */
+			/** the account it is hidden from (one who blocked the sender), if any */
 			hiddenFrom?: Address;
 			/** whom to push it to: loaded in the send itself, no further read */
 			pushTo: PushRecipient[];
@@ -123,13 +143,16 @@ export type AppendResult =
 export interface ConversationStore {
 	/**
 	 * Append a message checked by the caller (signature, window, sender), from
-	 * `sender` to `recipient` (a 1:1 conversation): dedup by messageID, the
-	 * domain-level block check (a message from a sender the recipient blocked is
+	 * member `sender` to member `recipient` (a 1:1 conversation, ADR-0008):
+	 * dedup by messageID, the domain-level block check (a message from a sender
+	 * the recipient's account blocked, as its account or as this member, is
 	 * stored hidden from the recipient and acknowledged as any other), the next
-	 * seq, and the members' inbox rows. Statements bounded, whatever the history.
+	 * seq, and the members' inbox rows (the recipient's accepted when it is
+	 * another handle of the sender's account). Statements bounded, whatever the
+	 * history.
 	 */
-	append(message: MessageToSend, members: {sender: Address; recipient: Address}, now: number): Promise<AppendResult>;
-	/** a page of messages for `reader`, by seq (see `ActionListMessages`), never one hidden from it */
+	append(message: MessageToSend, members: {sender: Member; recipient: Member}, now: number): Promise<AppendResult>;
+	/** a page of messages for the account `reader`, by seq (see `ActionListMessages`), never one hidden from it */
 	listMessages(
 		reader: Address,
 		key: ConversationKey,
@@ -138,9 +161,11 @@ export interface ConversationStore {
 }
 
 /**
- * Inbox: per user, their conversation list (ordered by last message, filtered
- * by status, with unread state from `lastReadSeq`) and their domain-level
- * blocks. Its live side (pushed frames) is `LiveInbox`.
+ * Inbox: per user (an account), their conversation list (ordered by last
+ * message, filtered by status and by handle, with unread state from
+ * `lastReadSeq`), one row per member the account is in each conversation
+ * (ADR-0008), and their domain-level blocks. Its live side (pushed frames) is
+ * `LiveInbox`.
  *
  * Every change of a row gives it the user's next inbox version in the domain
  * (`Conversation.version`, `@missiv/common`'s inbox.ts): a write that changes
@@ -157,25 +182,30 @@ export interface Inbox {
 	 * `since` is above the inbox's version
 	 */
 	changes(user: Address, domain: string, page: {since: number; limit: number}): Promise<InboxChanges>;
-	/** one row of the user's inbox (what a `conversation` frame carries), if the user has it */
-	getConversation(user: Address, key: ConversationKey): Promise<Conversation | undefined>;
+	/** the user's rows of a conversation (what `conversation` frames carry): none, one, or two (two of its handles) */
+	getConversations(user: Address, key: ConversationKey): Promise<Conversation[]>;
+	/** a page of the user's rows; `handle` keeps one handle's (see `ActionListConversations`) */
 	listConversations(
 		user: Address,
 		scope: {domain: string; namespace: string},
-		page: {status?: ConversationStatus; before?: string; limit: number},
+		page: {status?: ConversationStatus; handle?: string; before?: string; limit: number},
 	): Promise<{conversations: Conversation[]; cursor?: string}>;
-	accept(user: Address, key: ConversationKey): Promise<void>;
-	/** reject the conversation and block `other` in the domain */
-	reject(user: Address, key: ConversationKey, other: Address, now: number): Promise<void>;
-	unblock(user: Address, domain: string, blocked: Address): Promise<void>;
+	/** accept the row of `member` */
+	accept(member: Member, key: ConversationKey): Promise<void>;
+	/** reject the row of `member`, and block the member `other` from `member`'s account in the domain */
+	reject(member: Member, key: ConversationKey, other: Member, now: number): Promise<void>;
+	/** `user` blocks `target` in the domain (a member, or a whole account); never its own account */
+	block(user: Address, domain: string, target: BlockTarget, now: number): Promise<void>;
+	/** lift `user`'s block of `target` (with a handle); with none, every block of that account */
+	unblock(user: Address, domain: string, target: BlockTarget): Promise<void>;
 	/**
-	 * lastReadSeq = max(lastReadSeq, min(seq, lastSeq)); then, when both members
-	 * share read receipts in the domain, the other member's row takes it as its
-	 * `otherReadSeq` (raised only, at most that row's `lastSeq`, with the other
-	 * member's next inbox version), even when `user`'s own row did not move (its
-	 * own message had moved it).
+	 * lastReadSeq = max(lastReadSeq, min(seq, lastSeq)) of `member`'s row; then,
+	 * when both members' accounts share read receipts in the domain, the other
+	 * member's row takes it as its `otherReadSeq` (raised only, at most that
+	 * row's `lastSeq`, with the other account's next inbox version), even when
+	 * `member`'s own row did not move (its own message had moved it).
 	 */
-	markRead(user: Address, key: ConversationKey, seq: number): Promise<void>;
+	markRead(member: Member, key: ConversationKey, seq: number): Promise<void>;
 	/** the user's settings in the domain, the defaults where it set none */
 	getSettings(user: Address, domain: string): Promise<InboxSettings>;
 	/** change the fields given, keep the others; answers the settings now */

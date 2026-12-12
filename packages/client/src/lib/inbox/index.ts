@@ -52,6 +52,7 @@ import {
 	INBOX_WS_PROTOCOL,
 	MAX_PAGE_SIZE,
 	inboxConversationKey,
+	MAX_SYNC_CONVERSATIONS,
 	parseInboxConversationKey,
 	type Conversation,
 	type InboxServerFrame,
@@ -106,7 +107,8 @@ export type InboxChannel = {
 	 * ask for the messages after `since` (by `inboxConversationKey`): resolves
 	 * once the server answered (the socket's `ready`, or the polled reads), or at
 	 * once when the channel is not open, since every listener syncs again on the
-	 * next `onOpen`
+	 * next `onOpen`. On the socket, more than `MAX_SYNC_CONVERSATIONS` go as
+	 * several frames (a server closes the socket on a larger one)
 	 */
 	sync(since: Record<string, number>): Promise<void>;
 	readonly connected: boolean;
@@ -200,8 +202,11 @@ export function openInboxChannel(params: {
 	let looking = false;
 	/** per conversation (`inboxConversationKey`), the highest seq known to be held: synced, passed on, or its row's */
 	const held = new Map<string, number>();
-	/** per conversation, its newest row seen (by version), so a sync by polling can hand it to a store that joined later */
-	const rows = new Map<string, Conversation>();
+	/**
+	 * per conversation, its newest rows seen (by version), one per handle of the
+	 * account (ADR-0008), so a sync by polling can hand them to a store that joined later
+	 */
+	const rows = new Map<string, Map<string, Conversation>>();
 
 	const each = (f: (listener: InboxListener) => void) => {
 		for (const listener of [...listeners]) {
@@ -226,9 +231,12 @@ export function openInboxChannel(params: {
 			version = conversation.version;
 		}
 		const key = inboxConversationKey(conversation);
-		const known = rows.get(key);
+		let ofConversation = rows.get(key);
+		if (!ofConversation) rows.set(key, (ofConversation = new Map()));
+		const handle = conversation.handle ?? '';
+		const known = ofConversation.get(handle);
 		if (!known || (conversation.version ?? 0) >= (known.version ?? 0)) {
-			rows.set(key, conversation);
+			ofConversation.set(handle, conversation);
 		}
 		each((l) => l.onConversation?.(conversation));
 	}
@@ -494,9 +502,10 @@ export function openInboxChannel(params: {
 		await Promise.all(
 			Object.entries(since).map(async ([conversation, seq]) => {
 				hold(conversation, seq);
-				// the row, as a socket's sync answers it: the newest this channel saw
-				const known = rows.get(conversation);
-				if (known) each((l) => l.onConversation?.(known));
+				// the rows, as a socket's sync answers them: the newest this channel saw
+				for (const known of rows.get(conversation)?.values() ?? []) {
+					each((l) => l.onConversation?.(known));
+				}
 				try {
 					await readAfter(conversation, seq, current);
 				} catch (err) {
@@ -564,15 +573,27 @@ export function openInboxChannel(params: {
 			}
 			if (!socket) return Promise.resolve();
 			const ws = socket;
-			return new Promise<void>((resolve) => {
-				pending.push(resolve);
-				try {
-					ws.send(JSON.stringify({ type: 'sync', since }));
-				} catch {
-					pending = pending.filter((p) => p !== resolve);
-					resolve();
-				}
-			});
+			// a server takes at most MAX_SYNC_CONVERSATIONS per frame (it closes the socket on a larger
+			// one): a larger sync is sent as several frames, each answered by its own `ready`
+			const entries = Object.entries(since);
+			const frames: Record<string, number>[] = [];
+			for (let i = 0; i < entries.length; i += MAX_SYNC_CONVERSATIONS) {
+				frames.push(Object.fromEntries(entries.slice(i, i + MAX_SYNC_CONVERSATIONS)));
+			}
+			return Promise.all(
+				frames.map(
+					(frame) =>
+						new Promise<void>((resolve) => {
+							pending.push(resolve);
+							try {
+								ws.send(JSON.stringify({ type: 'sync', since: frame }));
+							} catch {
+								pending = pending.filter((p) => p !== resolve);
+								resolve();
+							}
+						})
+				)
+			).then(() => undefined);
 		},
 		get connected() {
 			return connected;

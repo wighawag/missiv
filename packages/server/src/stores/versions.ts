@@ -92,25 +92,27 @@ export function createInboxVersionCache(options: {maxEntries?: number} = {}): In
 				conversations: {
 					append: (message, members, now) =>
 						writing(conversations.append(message, members, now), [
-							[message.domain, members.sender],
-							[message.domain, members.recipient],
+							[message.domain, members.sender.account],
+							[message.domain, members.recipient.account],
 						]),
 					listMessages: (reader, key, page) => conversations.listMessages(reader, key, page),
 				},
 				inbox: {
 					update: (update) => writing(inbox.update(update), [[update.domain, update.user]]),
-					getConversation: (user, key) => inbox.getConversation(user, key),
+					getConversations: (user, key) => inbox.getConversations(user, key),
 					listConversations: (user, scope, page) => inbox.listConversations(user, scope, page),
-					accept: (user, key) => writing(inbox.accept(user, key), [[key.domain, user]]),
-					reject: (user, key, other, now) => writing(inbox.reject(user, key, other, now), [[key.domain, user]]),
-					// changes no row, so no version
-					unblock: (user, domain, blocked) => inbox.unblock(user, domain, blocked),
+					accept: (member, key) => writing(inbox.accept(member, key), [[key.domain, member.account]]),
+					reject: (member, key, other, now) =>
+						writing(inbox.reject(member, key, other, now), [[key.domain, member.account]]),
+					// change no row, so no version
+					block: (user, domain, target, now) => inbox.block(user, domain, target, now),
+					unblock: (user, domain, target) => inbox.unblock(user, domain, target),
 					// the reader's row, and the other member's (its read receipt)
-					markRead: (user, key, seq) =>
+					markRead: (member, key, seq) =>
 						writing(
-							inbox.markRead(user, key, seq),
-							(membersOfConversationID(key.conversationID) ?? [user]).map(
-								(member) => [key.domain, member] as [string, Address],
+							inbox.markRead(member, key, seq),
+							(membersOfConversationID(key.conversationID) ?? [member]).map(
+								(m) => [key.domain, m.account] as [string, Address],
 							),
 						),
 					getSettings: (user, domain) => inbox.getSettings(user, domain),

@@ -14,6 +14,7 @@ import type {
 	ActionReject,
 	ActionSendMessage,
 	ActionSetSettings,
+	ActionBlock,
 	ActionUnblock,
 	ErrorCode,
 	ErrorResponse,
@@ -31,6 +32,7 @@ import type {
 	ResponseReject,
 	ResponseSendMessage,
 	ResponseSetSettings,
+	ResponseBlock,
 	ResponseUnblock
 } from '@missiv/common';
 
@@ -264,12 +266,17 @@ export class API {
 		return this.authenticatedCall<ResponseAccept>('/private/accept', action, options);
 	}
 
-	/** Reject a conversation, which blocks its other member in the domain. */
+	/** Reject a conversation (the row of `handle`), which blocks its other member in the domain. */
 	async reject(action: ActionReject, options: APIOptions) {
 		return this.authenticatedCall<ResponseReject>('/private/reject', action, options);
 	}
 
-	/** Let a member you blocked (by rejecting their conversation) reach you again. */
+	/** Block a member (`address` as `handle`), or with no `handle` the whole account, in the domain (ADR-0008). */
+	async block(action: ActionBlock, options: APIOptions) {
+		return this.authenticatedCall<ResponseBlock>('/private/block', action, options);
+	}
+
+	/** Let a member you blocked reach you again: with `handle` that member's block, without every block of the account. */
 	async unblock(action: ActionUnblock, options: APIOptions) {
 		return this.authenticatedCall<ResponseUnblock>('/private/unblock', action, options);
 	}

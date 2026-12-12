@@ -372,7 +372,9 @@ describe('live inbox channel', () => {
 					conversationID: AB,
 					messageID: message.messageID,
 					sender: A.address,
+					senderHandle: '',
 					recipient: B.address,
+					recipientHandle: '',
 					appOrigin: 'https://test.com',
 				},
 			]);

@@ -7,7 +7,8 @@ import {
 	HEARTBEAT_INTERVAL_MS,
 	HEARTBEAT_PING,
 	HEARTBEAT_PONG,
-	HEARTBEAT_TIMEOUT_MS
+	HEARTBEAT_TIMEOUT_MS,
+	MAX_SYNC_CONVERSATIONS
 } from '@missiv/common';
 import type { API } from '$lib/API.js';
 import { openInboxChannel, type InboxSocket } from './index.js';
@@ -179,5 +180,44 @@ describe("the live inbox channel's features", () => {
 		expect(channel.features).toEqual([]);
 		unsubscribe();
 		expect(channel.features).toBeUndefined();
+	});
+});
+
+describe("the live inbox channel's sync", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('sends more than MAX_SYNC_CONVERSATIONS as several frames, and resolves once each is ready', async () => {
+		const { sockets, createWebSocket } = fakeSockets();
+		const channel = channelOf(createWebSocket);
+		const unsubscribe = channel.subscribe({});
+		await vi.advanceTimersByTimeAsync(0);
+		sockets[0].emit('open');
+		const since = Object.fromEntries(
+			Array.from({ length: MAX_SYNC_CONVERSATIONS * 2 + 1 }, (_, i) => [`ns:c${i}`, i])
+		);
+		let done = false;
+		const synced = channel.sync(since).then(() => (done = true));
+		const frames = sockets[0].sent.map(
+			(text) => JSON.parse(text) as { type: string; since: object }
+		);
+		expect(frames.map((frame) => [frame.type, Object.keys(frame.since).length])).toEqual([
+			['sync', MAX_SYNC_CONVERSATIONS],
+			['sync', MAX_SYNC_CONVERSATIONS],
+			['sync', 1]
+		]);
+		expect(Object.assign({}, ...frames.map((frame) => frame.since))).toEqual(since);
+		for (let i = 0; i < 3; i++) {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(done).toBe(false);
+			sockets[0].emit('message', { data: JSON.stringify({ type: 'ready' }) });
+		}
+		await synced;
+		expect(done).toBe(true);
+		unsubscribe();
 	});
 });

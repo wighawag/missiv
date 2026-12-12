@@ -52,6 +52,7 @@ function rowOf(domain: string, lastSeq: number, version: number): Conversation {
 		domain,
 		namespace: NAMESPACE,
 		conversationID: CONVERSATION,
+		handle: '',
 		members: [],
 		status: 'accepted',
 		lastSeq,

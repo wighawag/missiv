@@ -48,7 +48,7 @@ afterEach(() => {
 describe("the live inbox's sockets on Node.js and Bun", () => {
 	const stores = {
 		conversations: {listMessages: async () => ({messages: [], hasMore: false})},
-		inbox: {getConversation: async () => undefined, update: async () => {}},
+		inbox: {getConversations: async () => [], update: async () => {}},
 	};
 
 	function open() {

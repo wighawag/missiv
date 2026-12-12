@@ -2,13 +2,17 @@
 // members' open sockets (`LiveInbox`, ADR-0006 "Live channel") and the Web Push
 // to its recipient. Run after the response (`waitUntil` where the platform has
 // one); a failure is logged, never the send's.
-import type {Address, InboxServerFrame, Message} from '@missiv/common';
+import type {Address, InboxServerFrame, Member, Message} from '@missiv/common';
 import type {Env} from './env.js';
 import {pushNotifierFromEnv} from './push.js';
 import type {AppendResult, ConversationKey, LiveInbox, Stores} from './stores/ports.js';
 import type {ServerOptions} from './types.js';
 
-/** The frames of one member after a change: the message (if any) and its inbox row, read only when it is online. */
+/**
+ * The frames of one account after a change: the message (if any) and its inbox
+ * rows of the conversation (one per handle it is a member as), read only when
+ * it is online.
+ */
 async function framesOf(
 	stores: Stores,
 	live: LiveInbox,
@@ -20,8 +24,7 @@ async function framesOf(
 		return [];
 	}
 	const frames: InboxServerFrame[] = message ? [{type: 'message', message}] : [];
-	const conversation = await stores.inbox.getConversation(user, key);
-	if (conversation) {
+	for (const conversation of await stores.inbox.getConversations(user, key)) {
 		frames.push({type: 'conversation', conversation});
 	}
 	return frames;
@@ -29,8 +32,9 @@ async function framesOf(
 
 /**
  * After an append: the message and each member's inbox row to the members'
- * sockets (the sender's included, for its other devices; not the member it is
- * hidden from), then the push to each `pushTo` recipient, unless
+ * sockets (the sender's included, for its other devices; not the account it is
+ * hidden from; once to an account that is both members, two of its handles),
+ * then the push to each `pushTo` recipient, unless
  * `PUSH_SKIP_WHEN_ONLINE` is `true` and the recipient has a socket open in the
  * domain. An inbox row is read only for a member who is online, so a send to
  * members with no socket costs no read more than before.
@@ -40,7 +44,7 @@ export async function deliverAppended<CustomEnv extends Env>(
 	env: CustomEnv,
 	stores: Stores,
 	result: Extract<AppendResult, {status: 'appended'}>,
-	members: {sender: Address; recipient: Address},
+	members: {sender: Member; recipient: Member},
 ): Promise<void> {
 	const {message} = result;
 	// the frames are this process's to publish only where it holds the sockets; a
@@ -49,7 +53,10 @@ export async function deliverAppended<CustomEnv extends Env>(
 	const online = live ?? options.getLiveInboxRouter?.(env);
 	const tasks: Promise<unknown>[] = [];
 	if (live) {
-		const to = result.hiddenFrom === members.recipient ? [members.sender] : [members.sender, members.recipient];
+		const to = new Set<Address>([members.sender.account]);
+		if (result.hiddenFrom !== members.recipient.account) {
+			to.add(members.recipient.account);
+		}
 		for (const user of to) {
 			tasks.push(
 				framesOf(stores, live, user, message, message).then((frames) =>
@@ -73,8 +80,10 @@ export async function deliverAppended<CustomEnv extends Env>(
 						namespace: message.namespace,
 						conversationID: message.conversationID,
 						messageID: message.messageID,
-						sender: members.sender,
+						sender: members.sender.account,
+						senderHandle: members.sender.handle,
 						recipient: to.address,
+						recipientHandle: to.handle,
 						appOrigin: to.appOrigin,
 					});
 				})(),

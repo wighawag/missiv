@@ -31,6 +31,7 @@ export type {
 
 export type {
 	AppendResult,
+	BlockTarget,
 	ConversationKey,
 	ConversationStore,
 	Inbox,
@@ -48,9 +49,12 @@ export {
 	cachedKeyDirectory,
 	createInboxVersionCache,
 	createSQLStores,
+	ACCOUNT_BLOCK,
 	DEFAULT_INBOX_SETTINGS,
 	definedOf,
+	formatConversationCursor,
 	inboxChangesOf,
+	parseConversationCursor,
 	SQLConversationStore,
 	SQLInbox,
 	SQLKeyDirectory,

@@ -5,14 +5,16 @@
 import {withPushHandoff, type Address, type MissivPushData, type MissivPushHandoff} from '@missiv/common';
 import type {Env} from './env.js';
 
-/** A new message for `recipient`, from `sender`, in a conversation of `domain`. */
+/** A new message for `recipient` as `recipientHandle`, from `sender` as `senderHandle` ('' for none), in a conversation of `domain`. */
 export type NewMessageNotification = {
 	domain: string;
 	namespace: string;
 	conversationID: string;
 	messageID: string;
 	sender: Address;
+	senderHandle?: string;
 	recipient: Address;
+	recipientHandle?: string;
 	/** the recipient's app origin, where the notification leads */
 	appOrigin?: string;
 };
@@ -52,6 +54,7 @@ export function pushMessage(notification: NewMessageNotification) {
 		namespace: notification.namespace,
 		conversationID: notification.conversationID,
 		recipient: notification.recipient,
+		recipientHandle: notification.recipientHandle ?? '',
 	};
 	const data: MissivPushData = {
 		type: 'message',
@@ -60,7 +63,9 @@ export function pushMessage(notification: NewMessageNotification) {
 		conversationID: notification.conversationID,
 		messageID: notification.messageID,
 		sender: notification.sender,
+		senderHandle: notification.senderHandle ?? '',
 		recipient: notification.recipient,
+		recipientHandle: notification.recipientHandle ?? '',
 	};
 	return {
 		web_push: 8030 as const,

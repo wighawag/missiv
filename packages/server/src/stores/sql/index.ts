@@ -4,7 +4,14 @@ import {SQLKeyDirectory} from './KeyDirectory.js';
 import {SQLConversationStore, SQLInbox} from './messaging.js';
 
 export {SQLKeyDirectory, SQLConversationStore, SQLInbox};
-export {inboxChangesOf, DEFAULT_INBOX_SETTINGS, definedOf} from './messaging.js';
+export {
+	ACCOUNT_BLOCK,
+	inboxChangesOf,
+	DEFAULT_INBOX_SETTINGS,
+	definedOf,
+	formatConversationCursor,
+	parseConversationCursor,
+} from './messaging.js';
 
 /**
  * The three ports over one SQL database (ADR-0005's Node.js and Bun

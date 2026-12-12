@@ -73,9 +73,12 @@ describe('full conversation flow', () => {
 
 	it('a conversation is of two: a group conversationID is refused', async () => {
 		await h.register(C);
-		const group = conversationIDOf([A.address, B.address, C.address]);
+		// a group's ID is chosen, never derived from its members (ADR-0008): no form names three
+		expect(() => conversationIDOf([A.address, B.address, C.address])).toThrow();
 		const message = await h.compose({from: A, to: B});
-		await expect(h.sendMessage(A, {...message, conversationID: group})).rejects.toMatchObject({status: 400});
+		await expect(h.sendMessage(A, {...message, conversationID: `0x${'c'.repeat(64)}`})).rejects.toMatchObject({
+			status: 400,
+		});
 	});
 
 	it('rejecting conversation requests', async () => {

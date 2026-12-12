@@ -35,9 +35,10 @@ const BOB = `0x${'b'.repeat(40)}` as const;
 const header = {
 	domain: 'example.com',
 	namespace: 'chat',
-	conversationID: `${BOB}${ALICE}`,
+	conversationID: `${BOB}.e-2,${ALICE}.e-1`,
 	messageID: '01JDQ4ZK8Y3V5W6X7Y8Z9A0B1C',
 	sender: ALICE,
+	senderHandle: 'e-1',
 	senderKeyRef: ALICE_KEY_REF,
 	scheme: 'pairwise-v1',
 	keyID: `${ALICE_KEY_REF}:${BOB_KEY_REF}`,
@@ -47,21 +48,22 @@ const IV = new Uint8Array(12).map((_, i) => i);
 const VECTORS = {
 	pairwise: {
 		text: 'hello bob',
-		content: 'AAECAwQFBgcICQoLgMfWwlLKTj-vGZ4DDdj-P1L1C29jxUcRMw',
+		content: 'AAECAwQFBgcICQoLNBhkG795oJP_BcZr5woXNL6pDyMW2cgJWg',
 		payload: [
 			'missiv message',
 			'domain: example.com',
 			'namespace: chat',
-			'conversation: 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+			'conversation: 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.e-2,0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e-1',
 			'id: 01JDQ4ZK8Y3V5W6X7Y8Z9A0B1C',
 			'sender: 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+			'senderHandle: e-1',
 			'senderKey: 0x34b33c375e48d0a74fbd42558a88d43034a54317f31c9c1b9970d4f40d097e2c',
 			'scheme: pairwise-v1',
 			'keyID: 0x34b33c375e48d0a74fbd42558a88d43034a54317f31c9c1b9970d4f40d097e2c:0x6732aeb1747705711f21b1615c9bbeb174460a6debf5b91d6bc308cdb5ba600e',
-			'content: 0x214bd28bd37b5039cd4c0037e8a5f6d9130698f8e7d360fedbddc08c5766d319',
+			'content: 0x8ffac1116066b662cb18f07f984aab2a84b7846de388e712339e42409cc9351b',
 		].join('\n'),
 		signature:
-			'0x8007f3b6a2a52316c7ddb7681688d905686ebd76383859ea442a52a2c5ec15ac973cad4b91c405447a82bc97ed8d61ffb490820579fa7e81ffbdbfaada556d0c',
+			'0x13d8f91a0bfe34ca8701b4037f1eed1e6b7eda3721b7b795cdbb0feebef3b003a42c32c63dd6273b9c4afdfc02fb163fac98e0eacb8765c7ed502dc1fbcd9301',
 	},
 	clear: {
 		content: 'hi\nbob',
@@ -69,16 +71,17 @@ const VECTORS = {
 			'missiv message',
 			'domain: example.com',
 			'namespace: chat',
-			'conversation: 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+			'conversation: 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.e-2,0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e-1',
 			'id: 01JDQ4ZK8Y3V5W6X7Y8Z9A0B1C',
 			'sender: 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+			'senderHandle: e-1',
 			'senderKey: 0x34b33c375e48d0a74fbd42558a88d43034a54317f31c9c1b9970d4f40d097e2c',
 			'scheme: clear',
 			'keyID: none',
 			'content: 0x0fd4bbb9cd0b9db8ab17ca63480890a2b1eb1ca08bdd1b1cf1390ed23c24b083',
 		].join('\n'),
 		signature:
-			'0xb2d6b1256df46e92f63a97b3c50d8f98ccb366fe7f3470f2602e5d3116da3ac1586348bb768c435108cac68654a02054eee34e2adf184b212baa805cf4dcdf0c',
+			'0xb5caf51bce2115a5e27fb1b78d6720a2db2a34617672bb0dca3bf894a975e17d07b5d989e06843ae859fa550212371d70c650e25dd6b457a1642c14ed9ebf105',
 	},
 };
 
@@ -171,7 +174,10 @@ describe('a message signature', () => {
 		for (const original of [pairwiseMessage, clearMessage]) {
 			const message = await signed(original);
 			for (const moved of [
-				{...message, conversationID: `${BOB}0x${'c'.repeat(40)}`},
+				{...message, conversationID: `${BOB}.e-2,0x${'c'.repeat(40)}.e-1`},
+				{...message, conversationID: `${BOB},${ALICE}.e-1`},
+				{...message, senderHandle: 'e-3'},
+				{...message, senderHandle: ''},
 				{...message, namespace: 'other'},
 				{...message, domain: 'other.example.com'},
 				{...message, messageID: '01JDQ4ZK8Y3V5W6X7Y8Z9A0B1D'},
@@ -223,6 +229,20 @@ describe('a pairwise-v1 content', () => {
 		await expect(
 			decryptPairwise({...header, content: 'AAAA'}, bob.encryption.privateKey, alice.encryption.publicKey),
 		).rejects.toThrow();
+	});
+
+	it('reads between two handles of one account: its key set with itself, its keyRef twice in the keyID', async () => {
+		const own = {
+			...header,
+			conversationID: `${ALICE}.e-2,${ALICE}.e-1`,
+			keyID: pairwiseKeyID(ALICE_KEY_REF, ALICE_KEY_REF),
+		} as const;
+		const content = await encryptPairwise(own, 'to myself', alice.encryption.privateKey, alice.encryption.publicKey);
+		expect(await decryptPairwise({...own, content}, alice.encryption.privateKey, alice.encryption.publicKey)).toBe(
+			'to myself',
+		);
+		const message = {...own, content, signature: await signMessage({...own, content}, alice.signing.privateKey)};
+		expect(await verifyMessage(message, alice.signing.publicKey)).toBe(true);
 	});
 
 	it('has a fresh random IV each time', async () => {

@@ -1,5 +1,6 @@
 export type {
 	AppendResult,
+	BlockTarget,
 	ConversationKey,
 	ConversationStore,
 	Inbox,
@@ -15,9 +16,12 @@ export type {
 } from './ports.js';
 export {
 	createSQLStores,
+	ACCOUNT_BLOCK,
 	DEFAULT_INBOX_SETTINGS,
 	definedOf,
+	formatConversationCursor,
 	inboxChangesOf,
+	parseConversationCursor,
 	SQLConversationStore,
 	SQLInbox,
 	SQLKeyDirectory,

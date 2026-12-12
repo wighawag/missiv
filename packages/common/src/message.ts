@@ -1,8 +1,8 @@
 // The missiv message (ADR-0004 decisions 2 to 4, ADR-0006 "The message"): one
 // row per message, its one `content` readable by every member (no per-recipient
 // copy, the sender's own included), signed once by the sender's Ed25519 signing
-// key. The signature names the message's scope, its messageID, its sender and
-// key set, its scheme and keyID, and its content by SHA-256, so a message moved
+// key. The signature names the message's scope, its messageID, its sender (the
+// account and its handle, ADR-0008) and key set, its scheme and keyID, and its content by SHA-256, so a message moved
 // to another conversation, namespace, domain or messageID, or with another
 // content, verifies for none of them. The server checks it before storing (a
 // write filter, and what authorizes a send); the reading client checks it again
@@ -14,7 +14,8 @@
 //
 // - `clear`: `content` is the text; `keyID` is null. An introduction.
 // - `pairwise-v1` (1:1): `keyID` is the two members' keyRefs (delegated-identity's
-//   `keySetRef`), sorted, joined by `:` (`pairwiseKeyID`). The content key is
+//   `keySetRef`), sorted, joined by `:` (`pairwiseKeyID`); between two handles of
+//   one account, its keyRef twice (its key agreed with itself, ADR-0008). The content key is
 //   HKDF-SHA256 of the X25519 shared secret of those two key sets' encryption
 //   keys (empty salt, the message header as info, `messageHeaderLines`), so every
 //   message has its own key; `content` is base64url (unpadded) of a random
@@ -55,10 +56,15 @@ const MessageNamespaceSchema = z
 	.string()
 	.max(64)
 	.regex(/^[^\x00-\x1f\x7f]*$/, 'expected a namespace without control characters');
-/** `conversationIDOf` of the members: the two addresses for two, a 32-byte hash for more (refused while groups are). */
+/** `conversationIDOf` of two members (ADR-0008): their written forms, the greater first, joined by `,` (checked in full by `membersOfConversationID`). */
 const MessageConversationIDSchema = z
 	.string()
-	.regex(/^(0x[0-9a-f]{40}0x[0-9a-f]{40}|0x[0-9a-f]{64})$/, 'expected a conversationID (conversationIDOf)');
+	.regex(
+		/^0x[0-9a-f]{40}(\.[0-9A-Za-z_-]{1,64})?,0x[0-9a-f]{40}(\.[0-9A-Za-z_-]{1,64})?$/,
+		'expected a conversationID (conversationIDOf)',
+	);
+/** The sender's handle (ADR-0008): the app's label inside the account, '' for none; never `.`, `,` or a newline. */
+const MessageHandleSchema = z.string().regex(/^[0-9A-Za-z_-]{0,64}$/, 'expected a handle (up to 64 of [0-9A-Za-z_-])');
 /** A ULID (Crockford base32, uppercase): the client's, so the message carries its time. */
 export const MessageIDSchema = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/, 'expected a messageID (a ULID)');
 const MessageAddressSchema = z.custom<Hex>((v) => typeof v === 'string' && /^0x[0-9a-f]{40}$/.test(v), {
@@ -72,7 +78,8 @@ const PairwiseKeyIDSchema = z
 	.regex(/^0x[0-9a-f]{64}:0x[0-9a-f]{64}$/, 'expected a pairwise keyID (two keyRefs joined by `:`)')
 	.refine((keyID) => {
 		const [a, b] = keyID.split(':');
-		return a < b;
+		// equal between two handles of one account: its key set with itself (ADR-0008)
+		return a <= b;
 	}, 'expected a pairwise keyID with its two keyRefs sorted');
 /** A message signature by the sender's Ed25519 signing key: 64 bytes as lowercase 0x-prefixed hex. */
 export const MessageSignatureHexSchema = z.custom<Hex>((v) => typeof v === 'string' && /^0x[0-9a-f]{128}$/.test(v), {
@@ -85,6 +92,8 @@ const headerFields = {
 	conversationID: MessageConversationIDSchema,
 	messageID: MessageIDSchema,
 	sender: MessageAddressSchema,
+	/** the sender's handle, which with `sender` must be one of the members `conversationID` names */
+	senderHandle: MessageHandleSchema,
 	/** the keyRef of the sender's key set that signs it (`getKeySet` answers it after a replacement too) */
 	senderKeyRef: KeyRefSchema,
 };
@@ -173,6 +182,7 @@ export function messageHeaderLines(message: MessageHeader): string {
 		`conversation: ${h.conversationID}`,
 		`id: ${h.messageID}`,
 		`sender: ${h.sender}`,
+		`senderHandle: ${h.senderHandle}`,
 		`senderKey: ${h.senderKeyRef}`,
 		`scheme: ${h.scheme}`,
 		`keyID: ${h.keyID ?? 'none'}`,

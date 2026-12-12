@@ -9,7 +9,7 @@
 // The stores are below the route's checks: messages here carry well-formed but
 // unchecked signatures (the route verifies them, `test/client-server`).
 import type {RemoteSQL, SQLPreparedStatement} from 'remote-sql';
-import {conversationIDOf, newULID, type Address, type MessageToSend} from '@missiv/common';
+import {conversationIDOf, newULID, toMember, type Address, type Member, type MessageToSend} from '@missiv/common';
 import type {Stores} from '../src/stores/ports.js';
 
 /** The runner's functions the suite uses (vitest's and bun:test's share them). */
@@ -99,9 +99,13 @@ const SIGNATURE = `0x${'11'.repeat(64)}` as `0x${string}`;
 const OTHER_SIGNATURE = `0x${'22'.repeat(64)}` as `0x${string}`;
 const KEY_REF = `0x${'33'.repeat(32)}` as `0x${string}`;
 
+/** A member (ADR-0008): an account alone is the member with no handle. */
+type Who = Address | Member;
+const m = (who: Who): Member => toMember(who);
+
 function messageOf(
-	from: Address,
-	to: Address,
+	from: Who,
+	to: Who,
 	options: {domain?: string; namespace?: string; messageID?: string; signature?: `0x${string}`; content?: string} = {},
 ): MessageToSend {
 	return {
@@ -109,7 +113,8 @@ function messageOf(
 		namespace: options.namespace ?? NAMESPACE,
 		conversationID: conversationIDOf([from, to]),
 		messageID: options.messageID ?? newULID(),
-		sender: from,
+		sender: m(from).account,
+		senderHandle: m(from).handle,
 		senderKeyRef: KEY_REF,
 		scheme: 'clear',
 		keyID: null,
@@ -118,8 +123,18 @@ function messageOf(
 	};
 }
 
-function scope(a: Address, b: Address, domain = DOMAIN, namespace = NAMESPACE) {
+function scope(a: Who, b: Who, domain = DOMAIN, namespace = NAMESPACE) {
 	return {domain, namespace, conversationID: conversationIDOf([a, b])};
+}
+
+/** The account's only row of a conversation (undefined when it has none). */
+async function rowOfConversation(
+	stores: Stores,
+	user: Address,
+	key: {domain: string; namespace: string; conversationID: string},
+) {
+	const rows = await stores.inbox.getConversations(user, key);
+	return rows[0];
 }
 
 function hexKey(n: number): `0x${string}` {
@@ -142,12 +157,15 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 			? await setupSQL(sql)
 			: {db: undefined, recorder: undefined, stores: await (implementation as StoresImplementation).stores()};
 		let now = 1_000_000;
-		async function send(from: Address, to: Address, options: Parameters<typeof messageOf>[2] = {}) {
+		async function send(from: Who, to: Who, options: Parameters<typeof messageOf>[2] = {}) {
 			const message = messageOf(from, to, options);
 			now += 10;
-			return {message, result: await stores.conversations.append(message, {sender: from, recipient: to}, now)};
+			return {message, result: await stores.conversations.append(message, {sender: m(from), recipient: m(to)}, now)};
 		}
-		async function list(user: Address, page: {status?: 'accepted' | 'unaccepted' | 'rejected'; before?: string} = {}) {
+		async function list(
+			user: Address,
+			page: {status?: 'accepted' | 'unaccepted' | 'rejected'; handle?: string; before?: string} = {},
+		) {
 			return stores.inbox.listConversations(user, {domain: DOMAIN, namespace: NAMESPACE}, {limit: 100, ...page});
 		}
 		async function register(user: Address, n: number) {
@@ -224,7 +242,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {message} = await send(a, b);
 				await send(a, b);
 				const before = await list(b);
-				const retry = await stores.conversations.append(message, {sender: a, recipient: b}, 2_000_000);
+				const retry = await stores.conversations.append(message, {sender: m(a), recipient: m(b)}, 2_000_000);
 				expect(retry.status).toBe('duplicate');
 				if (retry.status !== 'duplicate') return;
 				expect(retry.message.seq).toBe(1);
@@ -239,7 +257,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {message} = await send(a, b);
 				const before = await list(b);
 				const forged = {...message, content: 'other', signature: OTHER_SIGNATURE};
-				expect((await stores.conversations.append(forged, {sender: a, recipient: b}, 2_000_000)).status).toBe(
+				expect((await stores.conversations.append(forged, {sender: m(a), recipient: m(b)}, 2_000_000)).status).toBe(
 					'conflict',
 				);
 				const page = await stores.conversations.listMessages(b, scope(a, b), {limit: 10});
@@ -256,7 +274,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const other = await send(a, b, {domain: 'other.com'});
 				expect(two.result.status === 'appended' && two.result.message.seq).toBe(1);
 				expect(other.result.status === 'appended' && other.result.message.seq).toBe(1);
-				await stores.inbox.accept(b, scope(a, b, DOMAIN, 'one'));
+				await stores.inbox.accept(m(b), scope(a, b, DOMAIN, 'one'));
 				const one = await stores.inbox.listConversations(b, {domain: DOMAIN, namespace: 'one'}, {limit: 10});
 				const inTwo = await stores.inbox.listConversations(b, {domain: DOMAIN, namespace: 'two'}, {limit: 10});
 				const inOther = await stores.inbox.listConversations(
@@ -278,7 +296,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const toB = await send(a, b);
 				const toC = await send(a, c);
 				expect(toB.result.status === 'appended' && toB.result.pushTo).toEqual([
-					{address: b, appOrigin: `https://${DOMAIN}`},
+					{address: b, handle: '', appOrigin: `https://${DOMAIN}`},
 				]);
 				expect(toC.result.status === 'appended' && toC.result.pushTo).toEqual([]);
 			});
@@ -315,10 +333,12 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				for (const other of others) {
 					await send(other, me);
 				}
-				await stores.inbox.accept(me, scope(others[1], me));
-				await stores.inbox.accept(me, scope(others[3], me));
+				await stores.inbox.accept(m(me), scope(others[1], me));
+				await stores.inbox.accept(m(me), scope(others[3], me));
 				const all = await list(me);
-				expect(all.conversations.map((c) => c.members.find((m) => m !== me))).toEqual([...others].reverse());
+				expect(all.conversations.map((c) => c.members.find((member) => member.account !== me)?.account)).toEqual(
+					[...others].reverse(),
+				);
 				const accepted = await list(me, {status: 'accepted'});
 				expect(accepted.conversations.map((c) => c.conversationID)).toEqual([
 					scope(others[3], me).conversationID,
@@ -346,7 +366,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const me = address();
 				const others = [address(), address(), address()];
 				for (const other of others) {
-					await stores.inbox.update({...scope(other, me), user: me, seq: 1, lastMessageAt: 5, own: false});
+					await stores.inbox.update({...scope(other, me), user: me, handle: '', seq: 1, lastMessageAt: 5, own: false});
 				}
 				const first = await stores.inbox.listConversations(me, {domain: DOMAIN, namespace: NAMESPACE}, {limit: 2});
 				const second = await stores.inbox.listConversations(
@@ -368,11 +388,11 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const [forB] = (await list(b)).conversations;
 				expect([forA.lastSeq, forA.lastReadSeq, forA.status]).toEqual([2, 2, 'accepted']);
 				expect([forB.lastSeq, forB.lastReadSeq, forB.status]).toEqual([2, 0, 'unaccepted']);
-				await stores.inbox.markRead(b, scope(a, b), 1);
+				await stores.inbox.markRead(m(b), scope(a, b), 1);
 				expect((await list(b)).conversations[0].lastReadSeq).toBe(1);
-				await stores.inbox.markRead(b, scope(a, b), 0);
+				await stores.inbox.markRead(m(b), scope(a, b), 0);
 				expect((await list(b)).conversations[0].lastReadSeq).toBe(1);
-				await stores.inbox.markRead(b, scope(a, b), 99);
+				await stores.inbox.markRead(m(b), scope(a, b), 99);
 				expect((await list(b)).conversations[0].lastReadSeq).toBe(2);
 				await send(b, a);
 				const [replied] = (await list(b)).conversations;
@@ -384,31 +404,31 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {send, list, stores} = await setup();
 				const [a, b, c] = [address(), address(), address()];
 				await send(a, b);
-				await stores.inbox.markRead(b, scope(a, b), 1);
+				await stores.inbox.markRead(m(b), scope(a, b), 1);
 				const [listed] = (await list(b)).conversations;
-				expect(await stores.inbox.getConversation(b, scope(a, b))).toEqual(listed);
-				expect(await stores.inbox.getConversation(c, scope(a, b))).toBeUndefined();
-				expect(await stores.inbox.getConversation(b, scope(a, b, DOMAIN, 'another namespace'))).toBeUndefined();
+				expect(await rowOfConversation(stores, b, scope(a, b))).toEqual(listed);
+				expect(await rowOfConversation(stores, c, scope(a, b))).toBeUndefined();
+				expect(await rowOfConversation(stores, b, scope(a, b, DOMAIN, 'another namespace'))).toBeUndefined();
 			});
 
 			it('applies an update only above its lastSeq: a repeated and a reordered update change nothing', async () => {
 				const {stores, list} = await setup();
 				const [a, b] = [address(), address()];
 				const update = (seq: number, lastMessageAt: number) =>
-					stores.inbox.update({...scope(a, b), user: b, seq, lastMessageAt, own: false});
+					stores.inbox.update({...scope(a, b), user: b, handle: '', seq, lastMessageAt, own: false});
 				await update(2, 200);
 				await update(1, 100); // arrives late
 				await update(2, 200); // retried
 				await update(2, 999); // a retry claiming another time
 				const [row] = (await list(b)).conversations;
 				expect([row.lastSeq, row.lastMessageAt, row.lastReadSeq, row.status]).toEqual([2, 200, 0, 'unaccepted']);
-				await stores.inbox.accept(b, scope(a, b));
+				await stores.inbox.accept(m(b), scope(a, b));
 				await update(3, 300);
 				const [after] = (await list(b)).conversations;
 				expect([after.lastSeq, after.lastMessageAt, after.status]).toEqual([3, 300, 'accepted']);
 				// the sender's own: accepted and read up to it, still monotonic
-				await stores.inbox.update({...scope(a, b), user: a, seq: 3, lastMessageAt: 300, own: true});
-				await stores.inbox.update({...scope(a, b), user: a, seq: 1, lastMessageAt: 100, own: true});
+				await stores.inbox.update({...scope(a, b), user: a, handle: '', seq: 3, lastMessageAt: 300, own: true});
+				await stores.inbox.update({...scope(a, b), user: a, handle: '', seq: 1, lastMessageAt: 100, own: true});
 				const [mine] = (await list(a)).conversations;
 				expect([mine.lastSeq, mine.lastReadSeq, mine.status]).toEqual([3, 3, 'accepted']);
 			});
@@ -434,7 +454,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				expect(rowA.version).toBeLessThan(rowB.version);
 				expect(first.version).toBe(rowB.version);
 				// a row as the list has it
-				expect(await stores.inbox.getConversation(me, scope(a, me))).toEqual(rowA);
+				expect(await rowOfConversation(stores, me, scope(a, me))).toEqual(rowA);
 				expect(await changes(stores, me, first.version)).toEqual({version: first.version, unchanged: true});
 
 				// another domain's rows are another inbox
@@ -442,7 +462,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				expect(await changes(stores, me, first.version)).toEqual({version: first.version, unchanged: true});
 
 				await send(c, me);
-				await stores.inbox.accept(me, scope(a, me));
+				await stores.inbox.accept(m(me), scope(a, me));
 				const second = await changes(stores, me, first.version);
 				expect(idsOf(second)).toEqual([scope(c, me).conversationID, scope(a, me).conversationID]);
 				if ('unchanged' in second) return;
@@ -464,7 +484,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const unchangedFrom = async (since: number) =>
 					expect(await changes(stores, me, since)).toEqual({version: since, unchanged: true});
 				const update = (seq: number) =>
-					stores.inbox.update({...key, user: me, seq, lastMessageAt: seq * 100, own: false});
+					stores.inbox.update({...key, user: me, handle: '', seq, lastMessageAt: seq * 100, own: false});
 
 				await send(a, me);
 				const first = await version();
@@ -478,26 +498,26 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				await update(2); // repeated
 				await unchangedFrom(afterUpdate);
 
-				await stores.inbox.accept(me, key);
+				await stores.inbox.accept(m(me), key);
 				const accepted = await version();
 				expect(accepted).toBeGreaterThan(afterUpdate);
-				await stores.inbox.accept(me, key);
+				await stores.inbox.accept(m(me), key);
 				await unchangedFrom(accepted);
 
-				await stores.inbox.markRead(me, key, 1);
+				await stores.inbox.markRead(m(me), key, 1);
 				const read = await version();
 				expect(read).toBeGreaterThan(accepted);
-				await stores.inbox.markRead(me, key, 1);
-				await stores.inbox.markRead(me, key, 0);
+				await stores.inbox.markRead(m(me), key, 1);
+				await stores.inbox.markRead(m(me), key, 0);
 				await unchangedFrom(read);
 
-				await stores.inbox.reject(me, key, a, 1);
+				await stores.inbox.reject(m(me), key, m(a), 1);
 				const rejected = await version();
 				expect(rejected).toBeGreaterThan(read);
 				// unblock changes no row; a message hidden from the blocker moves none of its rows
 				await send(a, me, {content: 'hidden'});
 				await unchangedFrom(rejected);
-				await stores.inbox.unblock(me, DOMAIN, a);
+				await stores.inbox.unblock(me, DOMAIN, {account: a});
 				await unchangedFrom(rejected);
 				await send(a, me, {content: 'seen'});
 				expect(await version()).toBeGreaterThan(rejected);
@@ -541,7 +561,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 
 		describe('read receipts', () => {
 			const rowOf = async (stores: Stores, user: Address, a: Address, b: Address) =>
-				(await stores.inbox.getConversation(user, scope(a, b)))!;
+				(await rowOfConversation(stores, user, scope(a, b)))!;
 
 			it("a markRead is the other member's read receipt: raised only, at most their lastSeq, with their next version", async () => {
 				const {send, stores} = await setup();
@@ -550,18 +570,18 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				await send(a, b);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(0);
 				const before = (await rowOf(stores, a, a, b)).version;
-				await stores.inbox.markRead(b, scope(a, b), 1);
+				await stores.inbox.markRead(m(b), scope(a, b), 1);
 				const read = await rowOf(stores, a, a, b);
 				expect(read.otherReadSeq).toBe(1);
 				expect(read.version).toBeGreaterThan(before);
 				// the reader's own row holds the other member's receipt, not its own
 				expect((await rowOf(stores, b, a, b)).otherReadSeq).toBe(0);
-				await stores.inbox.markRead(b, scope(a, b), 0);
+				await stores.inbox.markRead(m(b), scope(a, b), 0);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(1);
 				// a repeated markRead changes nothing, not even the version
-				await stores.inbox.markRead(b, scope(a, b), 1);
+				await stores.inbox.markRead(m(b), scope(a, b), 1);
 				expect((await rowOf(stores, a, a, b)).version).toBe(read.version);
-				await stores.inbox.markRead(b, scope(a, b), 99);
+				await stores.inbox.markRead(m(b), scope(a, b), 99);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(2);
 			});
 
@@ -572,10 +592,10 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				await send(b, a);
 				// b's own message read b up to 2, which a does not know of yet
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(0);
-				await stores.inbox.markRead(b, scope(a, b), 2);
+				await stores.inbox.markRead(m(b), scope(a, b), 2);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(2);
 				// and a's markRead is b's receipt
-				await stores.inbox.markRead(a, scope(a, b), 2);
+				await stores.inbox.markRead(m(a), scope(a, b), 2);
 				expect((await rowOf(stores, b, a, b)).otherReadSeq).toBe(2);
 			});
 
@@ -591,17 +611,17 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				expect(await stores.inbox.getSettings(b, DOMAIN)).toEqual({readReceipts: false});
 				// another domain keeps its own settings
 				expect(await stores.inbox.getSettings(b, 'other.com')).toEqual({readReceipts: true});
-				await stores.inbox.markRead(b, scope(a, b), 1);
+				await stores.inbox.markRead(m(b), scope(a, b), 1);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(0);
 				// an empty change keeps the settings
 				expect(await stores.inbox.setSettings(b, DOMAIN, {})).toEqual({readReceipts: false});
 				await stores.inbox.setSettings(b, DOMAIN, {readReceipts: true});
-				await stores.inbox.markRead(b, scope(a, b), 2);
+				await stores.inbox.markRead(m(b), scope(a, b), 2);
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(2);
 				// the sender stops sharing: it sees none, and none moves
 				await stores.inbox.setSettings(a, DOMAIN, {readReceipts: false});
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(0);
-				await stores.inbox.markRead(b, scope(a, b), 3);
+				await stores.inbox.markRead(m(b), scope(a, b), 3);
 				await stores.inbox.setSettings(a, DOMAIN, {readReceipts: true});
 				expect((await rowOf(stores, a, a, b)).otherReadSeq).toBe(2);
 			});
@@ -610,11 +630,11 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {send, stores} = await setup();
 				const [a, b] = [address(), address()];
 				await send(a, b);
-				await stores.inbox.reject(b, scope(a, b), a, 1);
+				await stores.inbox.reject(m(b), scope(a, b), m(a), 1);
 				await send(a, b, {content: 'hidden'});
 				await send(a, b, {content: 'hidden too'});
 				// a read up to its own hidden messages: b's row stops at the one it sees
-				await stores.inbox.markRead(a, scope(a, b), 3);
+				await stores.inbox.markRead(m(a), scope(a, b), 3);
 				const forB = await rowOf(stores, b, a, b);
 				expect([forB.lastSeq, forB.otherReadSeq]).toEqual([1, 1]);
 			});
@@ -625,7 +645,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {send, list, stores} = await setup();
 				const [a, b] = [address(), address()];
 				await send(a, b);
-				await stores.inbox.reject(b, scope(a, b), a, 1);
+				await stores.inbox.reject(m(b), scope(a, b), m(a), 1);
 				expect((await list(b)).conversations.map((c) => c.status)).toEqual(['rejected']);
 				const hidden = await send(a, b, {content: 'after the block'});
 				const elsewhere = await send(a, b, {namespace: 'other', content: 'in another namespace'});
@@ -659,9 +679,9 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {send, list, stores} = await setup();
 				const [a, b] = [address(), address()];
 				await send(a, b);
-				await stores.inbox.reject(b, scope(a, b), a, 1);
+				await stores.inbox.reject(m(b), scope(a, b), m(a), 1);
 				await send(a, b, {content: 'hidden'});
-				await stores.inbox.unblock(b, DOMAIN, a);
+				await stores.inbox.unblock(b, DOMAIN, {account: a});
 				const after = await send(a, b, {content: 'seen'});
 				expect(after.result.status === 'appended' && after.result.hiddenFrom).toBeUndefined();
 				const forB = await stores.conversations.listMessages(b, scope(a, b), {limit: 10});
@@ -676,7 +696,7 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const {send, list, stores} = await setup();
 				const [a, b] = [address(), address()];
 				await send(a, b);
-				await stores.inbox.reject(b, scope(a, b), a, 1);
+				await stores.inbox.reject(m(b), scope(a, b), m(a), 1);
 				await send(a, b, {content: 'hidden'});
 				await send(a, b, {namespace: 'other', content: 'hidden elsewhere'});
 				const reply = await send(b, a, {content: 'reply'});
@@ -699,11 +719,153 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 				const [a, b] = [address(), address()];
 				await send(a, b);
 				const {message} = await send(b, a, {content: 'before the block'});
-				await stores.inbox.reject(b, scope(a, b), a, 2_000_000);
-				const retry = await stores.conversations.append(message, {sender: b, recipient: a}, 2_000_010);
+				await stores.inbox.reject(m(b), scope(a, b), m(a), 2_000_000);
+				const retry = await stores.conversations.append(message, {sender: m(b), recipient: m(a)}, 2_000_010);
 				expect(retry.status).toBe('duplicate');
 				const after = await send(a, b, {content: 'still hidden'});
 				expect(after.result.status === 'appended' && after.result.hiddenFrom).toBe(b);
+			});
+		});
+
+		describe('member handles (ADR-0008)', () => {
+			const as = (account: Address, handle: string): Member => ({account, handle});
+
+			it('keeps one thread per pair of members, one row per handle, the sender handle on each message', async () => {
+				const {send, list, stores} = await setup();
+				const [a, b] = [address(), address()];
+				const [a1, a2, b1] = [as(a, 'e1'), as(a, 'e2'), as(b, 'e1')];
+				const first = await send(a1, b1, {content: 'from a1'});
+				const second = await send(a2, b1, {content: 'from a2'});
+				for (const {result} of [first, second]) {
+					expect(result.status === 'appended' && result.message.seq).toBe(1);
+				}
+				expect(first.result.status === 'appended' && first.result.message.senderHandle).toBe('e1');
+				expect(second.result.status === 'appended' && second.result.message.senderHandle).toBe('e2');
+				const forB = await list(b);
+				expect(forB.conversations.map((c) => [c.conversationID, c.handle])).toEqual([
+					[scope(a2, b1).conversationID, 'e1'],
+					[scope(a1, b1).conversationID, 'e1'],
+				]);
+				// one handle's inbox
+				expect((await list(a, {handle: 'e1'})).conversations.map((c) => c.conversationID)).toEqual([
+					scope(a1, b1).conversationID,
+				]);
+				expect((await list(a, {handle: 'e2'})).conversations.map((c) => c.conversationID)).toEqual([
+					scope(a2, b1).conversationID,
+				]);
+				expect((await list(a, {handle: ''})).conversations).toEqual([]);
+				expect((await list(a)).conversations.map((c) => c.handle)).toEqual(['e2', 'e1']);
+				const messages = await stores.conversations.listMessages(b, scope(a1, b1), {limit: 10});
+				expect(messages.messages.map((message) => [message.sender, message.senderHandle, message.content])).toEqual([
+					[a, 'e1', 'from a1'],
+				]);
+				// status changes name the row of one handle
+				await stores.inbox.accept(as(b, 'e1'), scope(a1, b1));
+				expect((await list(b, {status: 'accepted'})).conversations.map((c) => c.conversationID)).toEqual([
+					scope(a1, b1).conversationID,
+				]);
+				await stores.inbox.accept(as(b, 'other'), scope(a2, b1));
+				expect((await list(b, {status: 'accepted'})).conversations).toHaveLength(1);
+			});
+
+			it('lets two handles of one account talk: two rows, never a request, unread for the recipient, never pushed', async () => {
+				const {send, list, register, stores} = await setup();
+				const a = address();
+				await register(a, 4000);
+				const [a1, a2] = [as(a, 'e1'), as(a, 'e2')];
+				const {result} = await send(a1, a2, {content: 'to myself'});
+				expect(result.status).toBe('appended');
+				if (result.status !== 'appended') return;
+				expect(result.pushTo).toEqual([]);
+				expect(result.hiddenFrom).toBeUndefined();
+				const rows = await stores.inbox.getConversations(a, scope(a1, a2));
+				expect(rows.map((row) => [row.handle, row.status, row.lastSeq, row.lastReadSeq])).toEqual([
+					['e1', 'accepted', 1, 1],
+					['e2', 'accepted', 1, 0],
+				]);
+				// both rows in the account's list, each in its handle's
+				expect((await list(a)).conversations.map((c) => c.handle).sort()).toEqual(['e1', 'e2']);
+				expect((await list(a, {handle: 'e2', status: 'accepted'})).conversations).toHaveLength(1);
+				// the read receipt flows between them
+				await stores.inbox.markRead(a2, scope(a1, a2), 1);
+				const after = await stores.inbox.getConversations(a, scope(a1, a2));
+				expect(after.map((row) => [row.handle, row.lastReadSeq, row.otherReadSeq])).toEqual([
+					['e1', 1, 1],
+					['e2', 1, 0],
+				]);
+				// rejecting one's own other handle moves the row and blocks nothing
+				await stores.inbox.reject(a2, scope(a1, a2), a1, 1);
+				const again = await send(a1, a2, {content: 'still here'});
+				expect(again.result.status === 'appended' && again.result.hiddenFrom).toBeUndefined();
+				await expect(stores.inbox.block(a, DOMAIN, {account: a}, 1)).rejects.toThrow();
+			});
+
+			it('pages a list of every handle through the two rows of one conversation without skipping or repeating one', async () => {
+				const {stores} = await setup();
+				const [me, other] = [address(), address()];
+				const key = scope(as(me, 'e1'), as(me, 'e2'));
+				for (const handle of ['e1', 'e2']) {
+					await stores.inbox.update({...key, user: me, handle, seq: 1, lastMessageAt: 5, own: false, accepted: true});
+				}
+				await stores.inbox.update({...scope(other, me), user: me, handle: '', seq: 1, lastMessageAt: 5, own: false});
+				const seen: string[] = [];
+				let before: string | undefined;
+				do {
+					const page = await stores.inbox.listConversations(
+						me,
+						{domain: DOMAIN, namespace: NAMESPACE},
+						{limit: 1, before},
+					);
+					seen.push(...page.conversations.map((c) => `${c.conversationID}|${c.handle}`));
+					before = page.cursor;
+				} while (before);
+				expect(seen).toHaveLength(3);
+				expect(new Set(seen).size).toBe(3);
+			});
+
+			it('rejecting blocks the other member only; an account block blocks every handle of it', async () => {
+				const {send, stores} = await setup();
+				const [a, b] = [address(), address()];
+				const [a1, a2, b1, b2] = [as(a, 'e1'), as(a, 'e2'), as(b, 'e1'), as(b, 'e2')];
+				await send(a1, b1);
+				await stores.inbox.reject(b1, scope(a1, b1), a1, 1);
+				// a1 is blocked from every handle of b, a2 is not
+				const toB2 = await send(a1, b2, {content: 'to another handle'});
+				expect(toB2.result.status === 'appended' && toB2.result.hiddenFrom).toBe(b);
+				const fromA2 = await send(a2, b1, {content: 'from another handle'});
+				expect(fromA2.result.status === 'appended' && fromA2.result.hiddenFrom).toBeUndefined();
+				// the account block: every handle of a, an invented one included
+				await stores.inbox.block(b, DOMAIN, {account: a}, 2);
+				for (const from of [a2, as(a, 'new'), a]) {
+					const {result} = await send(from, b1, {content: 'blocked'});
+					expect(result.status === 'appended' && result.hiddenFrom).toBe(b);
+				}
+				// unblocking one member leaves the account block
+				await stores.inbox.unblock(b, DOMAIN, {account: a, handle: 'e1'});
+				const stillBlocked = await send(a1, b1);
+				expect(stillBlocked.result.status === 'appended' && stillBlocked.result.hiddenFrom).toBe(b);
+				// unblocking the account (no handle) lifts every block of it
+				await stores.inbox.block(b, DOMAIN, {account: a, handle: 'e1'}, 3);
+				await stores.inbox.unblock(b, DOMAIN, {account: a});
+				for (const from of [a1, a2]) {
+					const {result} = await send(from, b1, {content: 'seen'});
+					expect(result.status === 'appended' && result.hiddenFrom).toBeUndefined();
+				}
+			});
+
+			it("a reply lifts the blocker's block of that member, never its account block", async () => {
+				const {send, stores} = await setup();
+				const [a, b] = [address(), address()];
+				const [a1, a2, b1] = [as(a, 'e1'), as(a, 'e2'), as(b, 'e1')];
+				await send(a1, b1);
+				await stores.inbox.reject(b1, scope(a1, b1), a1, 1);
+				await send(b1, a1, {content: 'reply'});
+				const after = await send(a1, b1, {content: 'seen'});
+				expect(after.result.status === 'appended' && after.result.hiddenFrom).toBeUndefined();
+				await stores.inbox.block(b, DOMAIN, {account: a}, 1);
+				await send(b1, a2, {content: 'a reply to another handle'});
+				const blocked = await send(a2, b1, {content: 'still blocked'});
+				expect(blocked.result.status === 'appended' && blocked.result.hiddenFrom).toBe(b);
 			});
 		});
 

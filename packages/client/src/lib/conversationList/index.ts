@@ -49,13 +49,20 @@ export function countConversations(conversations: Conversation[]) {
 	return { numUnread, numUnaccepted };
 }
 
+const descending = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
+
 /** Newest message first, as `listConversations` orders them. */
 function byLastMessage(a: Conversation, b: Conversation) {
 	return (
 		b.lastMessageAt - a.lastMessageAt ||
-		(a.conversationID < b.conversationID ? 1 : a.conversationID > b.conversationID ? -1 : 0)
+		descending(a.conversationID, b.conversationID) ||
+		descending(a.handle ?? '', b.handle ?? '')
 	);
 }
+
+/** A row's key: its conversation and its handle (two rows of one conversation between two of the account's handles). */
+const rowKey = (conversation: Conversation) =>
+	`${conversation.conversationID}|${conversation.handle ?? ''}`;
 
 /**
  * The account's conversations in a domain and namespace, while subscribed: the
@@ -64,13 +71,18 @@ function byLastMessage(a: Conversation, b: Conversation) {
  * or changed unseen), then kept current by the inbox rows the channel passes on
  * (each new message, accept, reject, markRead, from any of the account's
  * devices and stores; pushed on its socket, or polled), applied by `lastSeq`
- * (never back). The store itself polls nothing.
+ * (never back). The store itself polls nothing. With `handle`, the rows of
+ * that handle of the account only (ADR-0008: one inbox per empire); without,
+ * every handle's (a conversation between two of its handles then shows twice,
+ * one row per handle).
  */
 export function openConversationList(params: {
 	registration: MissivRegistrationStore;
 	endpoint: string;
 	domain: string;
 	namespace: string;
+	/** keep the rows of one of the account's handles ('' for its rows with none) */
+	handle?: string;
 	/** the fetch the API calls go through (the in-process server in tests) */
 	fetch?: FetchFunction;
 	/** how the live channel's socket is made (default: `new WebSocket(url, protocols)`) */
@@ -108,9 +120,10 @@ export function openConversationList(params: {
 			let stopFetch: (() => void) | undefined;
 
 			function apply(map: Map<string, Conversation>, conversation: Conversation) {
-				const known = map.get(conversation.conversationID);
+				if (params.handle !== undefined && (conversation.handle ?? '') !== params.handle) return;
+				const known = map.get(rowKey(conversation));
 				if (!known || conversation.lastSeq >= known.lastSeq) {
-					map.set(conversation.conversationID, conversation);
+					map.set(rowKey(conversation), conversation);
 				}
 			}
 
@@ -124,7 +137,12 @@ export function openConversationList(params: {
 				pushedDuringFetch = [];
 				try {
 					const { conversations } = await api.listConversations(
-						{ type: 'listConversations', domain, namespace },
+						{
+							type: 'listConversations',
+							domain,
+							namespace,
+							...(params.handle !== undefined ? { handle: params.handle } : {})
+						},
 						{ privateKey }
 					);
 					if (!ctx.active) return;

@@ -2,10 +2,9 @@
 // with its TypeScript type inferred from it, so the server validates exactly what
 // the client is typed against. One source; nothing here is declared twice.
 import {z} from 'zod';
-import {keccak_256} from '@noble/hashes/sha3';
-import {bytesToHex} from '@noble/hashes/utils';
 import type {PublicKeySet} from 'delegated-identity';
 import {MessageToSendSchema, type Message} from './message.js';
+import {formatMember, HandleSchema, parseMember, sameMember, toMember, type Member} from './member.js';
 
 // ------------------------------------------------------------------------------------------------
 // primitives
@@ -46,6 +45,7 @@ export const PublicKeySchema = String0xSchema;
 
 const DomainSchema = z.string().min(1).max(253);
 const NamespaceSchema = z.string().max(64);
+/** `conversationIDOf` of two members: at most 2 * (42 + 1 + 64) + 1 = 215 characters (the sync key allows 256). */
 const ConversationIDSchema = z.string().min(1).max(256);
 
 // ------------------------------------------------------------------------------------------------
@@ -225,16 +225,20 @@ export type ConversationStatus = (typeof CONVERSATION_STATUSES)[number];
 
 /**
  * A conversation as one member's inbox lists it: keyed by `(domain, namespace,
- * conversationID)`, never by `conversationID` alone. `lastSeq` is the seq of
- * the newest message this member can see, `lastReadSeq` the newest it marked
+ * conversationID)`, never by `conversationID` alone, and by the member's
+ * `handle` (ADR-0008: an account holds one row per handle it is a member as,
+ * two in a conversation between two of its own handles). `lastSeq` is the seq
+ * of the newest message this member can see, `lastReadSeq` the newest it marked
  * read: the conversation is unread while `lastReadSeq < lastSeq`.
  */
 export type Conversation = {
 	domain: string;
 	namespace: string;
 	conversationID: string;
-	/** the two members, as `conversationID` names them */
-	members: Address[];
+	/** the handle of the member whose row this is ('' for none): its account is the inbox's */
+	handle: string;
+	/** the two members, as `conversationID` names them, the greater first */
+	members: Member[];
 	status: ConversationStatus;
 	lastSeq: number;
 	lastReadSeq: number;
@@ -272,14 +276,17 @@ const SeqSchema = z.number().int().nonnegative();
 
 /**
  * The account's conversations in a domain and namespace, newest message first,
- * from its inbox index; `status` filters. `cursor` is set when there are older
- * ones: pass it as `before` for the next page (it names the last item's
- * position, so a page never repeats or skips an item that did not move).
+ * from its inbox index; `status` filters, and `handle` keeps the rows of one of
+ * its handles (without it, every handle's: a conversation between two of its
+ * own handles is then listed twice, once per row). `cursor` is set when there
+ * are older ones: pass it as `before` for the next page (it names the last
+ * item's position, so a page never repeats or skips an item that did not move).
  */
 export const ActionListConversationsSchema = z.object({
 	type: z.literal('listConversations'),
 	...conversationScope,
 	status: z.enum(CONVERSATION_STATUSES).optional(),
+	handle: HandleSchema.optional(),
 	before: z.string().max(512).optional(),
 	limit: LimitSchema,
 });
@@ -291,30 +298,58 @@ const conversationFields = {
 	conversationID: ConversationIDSchema,
 };
 
-/** Accept a conversation request: it moves to the accepted conversations. */
-export const ActionAcceptSchema = z.object({type: z.literal('accept'), ...conversationFields});
+/** The fields naming one member's row of a conversation: the conversation, and the acting account's `handle` in it ('' by default). */
+const memberRowFields = {
+	...conversationFields,
+	handle: HandleSchema.optional(),
+};
+
+/** Accept a conversation request (the row of the account's `handle`): it moves to the accepted conversations. */
+export const ActionAcceptSchema = z.object({type: z.literal('accept'), ...memberRowFields});
 export type ActionAccept = z.infer<typeof ActionAcceptSchema>;
 export type ResponseAccept = {success: true};
 
 /**
- * Reject a conversation. It also blocks its other member in the whole domain:
- * what they send is acknowledged to them and never reaches you, in any
- * namespace, until `unblock`.
+ * Reject a conversation (the row of the account's `handle`). It also blocks
+ * its other MEMBER (that account as that handle) from every handle of the
+ * account, in the whole domain (ADR-0008): what they send is acknowledged to
+ * them and never reaches you, in any namespace, until `unblock`.
  */
-export const ActionRejectSchema = z.object({type: z.literal('reject'), ...conversationFields});
+export const ActionRejectSchema = z.object({type: z.literal('reject'), ...memberRowFields});
 export type ActionReject = z.infer<typeof ActionRejectSchema>;
 export type ResponseReject = {success: true};
 
+/**
+ * Block, in the whole domain and from every handle of the account: the member
+ * (`address` as `handle`), or with no `handle` the whole account, every handle
+ * of it (ADR-0008: a new handle costs missiv nothing). An account cannot block
+ * itself.
+ */
+export const ActionBlockSchema = z.object({
+	type: z.literal('block'),
+	domain: DomainSchema,
+	address: AddressSchema,
+	handle: HandleSchema.optional(),
+});
+export type ActionBlock = z.infer<typeof ActionBlockSchema>;
+export type ResponseBlock = {success: true};
+
+/**
+ * Let a blocked member reach you again: with `handle`, the block of that
+ * member; without, every block of the account (its account block and the
+ * blocks of each of its handles).
+ */
 export const ActionUnblockSchema = z.object({
 	type: z.literal('unblock'),
 	domain: DomainSchema,
 	address: AddressSchema,
+	handle: HandleSchema.optional(),
 });
 export type ActionUnblock = z.infer<typeof ActionUnblockSchema>;
 export type ResponseUnblock = {success: true};
 
-/** Mark the conversation read up to `seq` (never backwards, never past its last message). */
-export const ActionMarkReadSchema = z.object({type: z.literal('markRead'), ...conversationFields, seq: SeqSchema});
+/** Mark the conversation (the row of the account's `handle`) read up to `seq` (never backwards, never past its last message). */
+export const ActionMarkReadSchema = z.object({type: z.literal('markRead'), ...memberRowFields, seq: SeqSchema});
 export type ActionMarkRead = z.infer<typeof ActionMarkReadSchema>;
 export type ResponseMarkRead = {success: true};
 
@@ -427,40 +462,54 @@ export type ActionReset = z.infer<typeof ActionResetSchema>;
 // helpers
 // ------------------------------------------------------------------------------------------------
 
+/** A member, or an address alone (the member with no handle). */
+export type MemberLike = Address | {account: string; handle?: string};
+
 /**
- * The ID of the conversation between these members (lowercased, deduplicated):
- * `getConversationID` of the two for two, else keccak256 of the sorted addresses
- * joined by `:`. The server derives it the same way and refuses any other.
+ * The ID of the 1:1 conversation between two members (ADR-0008): their written
+ * forms (`formatMember`, the address lowercased), the greater first, joined by
+ * `,`. An address alone is the member with no handle. Two handles of one
+ * account are two members; the same member twice is refused (throws), as is
+ * anything but two members (a group's ID is chosen, never derived). The server
+ * reads the members back from it (`membersOfConversationID`) and refuses any
+ * other form.
  */
-export function conversationIDOf(members: Address[]): string {
-	const sorted = [...new Set(members.map((v) => v.toLowerCase()))].sort() as Address[];
-	if (sorted.length === 2) {
-		return getConversationID(sorted[0], sorted[1]);
+export function conversationIDOf(members: MemberLike[]): string {
+	if (members.length !== 2) {
+		throw new Error('a 1:1 conversation is between two members');
 	}
-	return `0x${bytesToHex(keccak_256(sorted.join(':')))}`;
+	return getConversationID(members[0], members[1]);
+}
+
+/** `conversationIDOf` of the two members. */
+export function getConversationID(memberA: MemberLike, memberB: MemberLike): string {
+	const a = toMember(memberA);
+	const b = toMember(memberB);
+	if (sameMember(a, b)) {
+		throw new Error('a conversation is between two different members');
+	}
+	const [first, second] = [formatMember(a), formatMember(b)];
+	return first > second ? `${first},${second}` : `${second},${first}`;
 }
 
 /**
- * The two members of a 1:1 conversationID (`getConversationID`'s form: the two
- * lowercase addresses, the greater first), or undefined for any other form (a
- * group's hash, a malformed ID, an account with itself).
+ * The two members of a 1:1 conversationID (`conversationIDOf`'s form: the two
+ * members' written forms, the greater first, joined by `,`), or undefined for
+ * any other form (a malformed ID, the same member twice, the wrong order).
  */
-export function membersOfConversationID(conversationID: string): [Address, Address] | undefined {
-	const match = /^(0x[0-9a-f]{40})(0x[0-9a-f]{40})$/.exec(conversationID);
-	if (!match || match[1] <= match[2]) {
+export function membersOfConversationID(conversationID: string): [Member, Member] | undefined {
+	const separator = conversationID.indexOf(',');
+	if (separator < 0) {
 		return undefined;
 	}
-	return [match[1] as Address, match[2] as Address];
-}
-
-export function getConversationID(accountA: Address, accountB: Address) {
-	accountA = accountA.toLowerCase() as PublicKey;
-	accountB = accountB.toLowerCase() as PublicKey;
-	if (accountA > accountB) {
-		return `${accountA}${accountB}`;
-	} else {
-		return `${accountB}${accountA}`;
+	const first = conversationID.slice(0, separator);
+	const second = conversationID.slice(separator + 1);
+	if (!(first > second)) {
+		return undefined;
 	}
+	const a = parseMember(first);
+	const b = parseMember(second);
+	return a && b ? [a, b] : undefined;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -542,6 +591,18 @@ export {
 } from './message.js';
 
 export {newULID, ulidAt, ulidTime} from './ids.js';
+
+export {
+	MAX_HANDLE_LENGTH,
+	HANDLE_PATTERN,
+	HandleSchema,
+	memberOf,
+	toMember,
+	formatMember,
+	parseMember,
+	sameMember,
+	type Member,
+} from './member.js';
 
 export {
 	INBOX_WS_PATH,

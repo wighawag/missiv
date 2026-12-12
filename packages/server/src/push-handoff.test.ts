@@ -115,10 +115,24 @@ describe('the readers', () => {
 	};
 
 	it('read a value of their shape, ignoring unknown fields', () => {
-		expect(readMissivPushData(data)).toStrictEqual(data);
-		expect(readMissivPushData({...data, added: 1})).toStrictEqual(data);
-		expect(readMissivPushHandoff(handoff.missiv)).toStrictEqual(handoff.missiv);
-		expect(readMissivPushHandoff({...handoff.missiv, added: 1})).toStrictEqual(handoff.missiv);
+		// the handles (ADR-0008) are '' where a push names none
+		const withHandles = {...data, senderHandle: '', recipientHandle: ''};
+		expect(readMissivPushData(data)).toStrictEqual(withHandles);
+		expect(readMissivPushData({...data, added: 1})).toStrictEqual(withHandles);
+		expect(readMissivPushData({...data, senderHandle: 'e1', recipientHandle: 'e2'})).toStrictEqual({
+			...data,
+			senderHandle: 'e1',
+			recipientHandle: 'e2',
+		});
+		expect(readMissivPushHandoff(handoff.missiv)).toStrictEqual({...handoff.missiv, recipientHandle: ''});
+		expect(readMissivPushHandoff({...handoff.missiv, added: 1})).toStrictEqual({
+			...handoff.missiv,
+			recipientHandle: '',
+		});
+		expect(readMissivPushHandoff({...handoff.missiv, recipientHandle: 'e2'})).toStrictEqual({
+			...handoff.missiv,
+			recipientHandle: 'e2',
+		});
 	});
 
 	it('give undefined for a missing, malformed or other-type value', () => {

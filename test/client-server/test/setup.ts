@@ -297,10 +297,15 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 		}
 	}
 
-	/** A message from `from` to `to`, composed and signed as the client does: an introduction (`clear`) by default. */
+	/**
+	 * A message from `from` to `to` (each as its handle, `fromHandle` / `toHandle`, '' by default,
+	 * ADR-0008), composed and signed as the client does: an introduction (`clear`) by default.
+	 */
 	function compose({
 		from,
 		to,
+		fromHandle,
+		toHandle,
 		content = 'Test message',
 		scheme = 'clear',
 		domain = DOMAIN,
@@ -309,6 +314,8 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 	}: {
 		from: TestUser;
 		to: TestUser;
+		fromHandle?: string;
+		toHandle?: string;
 		content?: string;
 		scheme?: 'clear' | 'pairwise-v1';
 		domain?: string;
@@ -317,13 +324,13 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 	}): Promise<MessageToSend> {
 		const params = {
 			destination: {domain, namespace},
-			sender: {address: from.address, keySet: from.keySet},
+			sender: {address: from.address, handle: fromHandle, keySet: from.keySet},
 			text: content,
 			messageID,
 		};
 		return scheme === 'pairwise-v1'
-			? composeMessage({...params, recipient: {address: to.address, keySet: publicOf(to.keySet)}})
-			: composeIntroduction({...params, recipient: {address: to.address}});
+			? composeMessage({...params, recipient: {address: to.address, handle: toHandle, keySet: publicOf(to.keySet)}})
+			: composeIntroduction({...params, recipient: {address: to.address, handle: toHandle}});
 	}
 
 	/** Send a message as `from` (on `from`'s session); a composed one, or `compose`'s. */
@@ -342,21 +349,36 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 		conversationID,
 	});
 
-	async function accept(user: TestUser, conversationID: string, where?: {domain?: string; namespace?: string}) {
-		await api.accept({type: 'accept', ...scope(conversationID, where)}, as(user));
+	/** `handle`: the row of which of the user's handles (ADR-0008; none by default) */
+	type Where = {domain?: string; namespace?: string; handle?: string};
+	const handleOf = (where?: Where) => (where?.handle !== undefined ? {handle: where.handle} : {});
+
+	async function accept(user: TestUser, conversationID: string, where?: Where) {
+		await api.accept({type: 'accept', ...scope(conversationID, where), ...handleOf(where)}, as(user));
 	}
 
-	async function reject(user: TestUser, conversationID: string, where?: {domain?: string; namespace?: string}) {
-		await api.reject({type: 'reject', ...scope(conversationID, where)}, as(user));
+	async function reject(user: TestUser, conversationID: string, where?: Where) {
+		await api.reject({type: 'reject', ...scope(conversationID, where), ...handleOf(where)}, as(user));
 	}
 
-	async function markRead(
-		user: TestUser,
-		conversationID: string,
-		seq: number,
-		where?: {domain?: string; namespace?: string},
-	) {
-		await api.markRead({type: 'markRead', ...scope(conversationID, where), seq}, as(user));
+	async function markRead(user: TestUser, conversationID: string, seq: number, where?: Where) {
+		await api.markRead({type: 'markRead', ...scope(conversationID, where), ...handleOf(where), seq}, as(user));
+	}
+
+	/** `user` blocks `blocked` as `handle`, or (none) the whole account, in the domain */
+	async function block(user: TestUser, blocked: TestUser, handle?: string, domain = DOMAIN) {
+		await api.block(
+			{type: 'block', domain, address: blocked.address, ...(handle !== undefined ? {handle} : {})},
+			as(user),
+		);
+	}
+
+	/** `user` unblocks `blocked` as `handle`, or (none) every block of the account */
+	async function unblock(user: TestUser, blocked: TestUser, handle?: string, domain = DOMAIN) {
+		await api.unblock(
+			{type: 'unblock', domain, address: blocked.address, ...(handle !== undefined ? {handle} : {})},
+			as(user),
+		);
 	}
 
 	/** Share (or stop sharing) `user`'s read receipts in the domain. */
@@ -382,11 +404,7 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 		return (await messages(user, conversationID, where)).map((m) => m.content);
 	}
 
-	async function conversations(
-		user: TestUser,
-		status?: ConversationStatus,
-		where?: {domain?: string; namespace?: string},
-	) {
+	async function conversations(user: TestUser, status?: ConversationStatus, where?: Where) {
 		return (
 			await api.listConversations(
 				{
@@ -394,6 +412,7 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 					domain: where?.domain ?? DOMAIN,
 					namespace: where?.namespace ?? NAMESPACE,
 					...(status ? {status} : {}),
+					...handleOf(where),
 				},
 				as(user),
 			)
@@ -409,12 +428,13 @@ export function createActions(api: API, options?: {before?: () => Promise<unknow
 		accept,
 		reject,
 		markRead,
+		block,
+		unblock,
 		shareReadReceipts,
 		messages,
 		contents,
 		conversations,
-		accepted: (user: TestUser, where?: {domain?: string; namespace?: string}) => conversations(user, 'accepted', where),
-		unaccepted: (user: TestUser, where?: {domain?: string; namespace?: string}) =>
-			conversations(user, 'unaccepted', where),
+		accepted: (user: TestUser, where?: Where) => conversations(user, 'accepted', where),
+		unaccepted: (user: TestUser, where?: Where) => conversations(user, 'unaccepted', where),
 	};
 }

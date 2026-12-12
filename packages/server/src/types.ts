@@ -154,6 +154,7 @@ export type ServerObject = {
 // The request schemas are @missiv/common's (one source for the server and the client).
 export {
 	ActionAcceptSchema,
+	ActionBlockSchema,
 	ActionEditDomainUserSchema,
 	ActionGetDomainUserSchema,
 	ActionGetKeySetSchema,

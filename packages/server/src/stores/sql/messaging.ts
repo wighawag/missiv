@@ -1,25 +1,39 @@
 // The ConversationStore and the Inbox over `remote-sql` (ADR-0005), for Node.js
-// (libSQL) and Bun (bun:sqlite): `Messages`,
-// `Inbox` and `Blocks` of one database, so a send is ONE transaction (one
-// `batch`): the dedup read, the append under the next seq with the block check,
-// both members' inbox rows, the lift of the sender's block of the recipient
-// (a message the blocker sends unblocks, ADR-0006 "Sending"), and the read of
-// what was stored (with the recipient's app origin, for the push). Six
-// statements, whatever the size of
-// the conversation or of the inboxes: each one is a lookup on a primary key or
-// a unique index (the next seq is the last one, read backwards on the
-// messages' primary key).
+// (libSQL) and Bun (bun:sqlite): `Messages`, `Inbox` and `Blocks` of one
+// database, so a send is ONE transaction (one `batch`): the dedup read, the
+// append under the next seq with the block check, both members' inbox rows,
+// the lift of the sender's block of the recipient member (a message the
+// blocker sends unblocks, ADR-0006 "Sending"; never an account block,
+// ADR-0008), and the read of what was stored (with the recipient's app origin,
+// for the push). Six statements, whatever the size of the conversation or of
+// the inboxes: each one is a lookup on a primary key or a unique index (the
+// next seq is the last one, read backwards on the messages' primary key; the
+// block check two keys of `Blocks`, the account's and the member's).
+//
+// A member is an account and a handle (ADR-0008): inbox rows are keyed by
+// (user, handle), blocks name a member or (`blockedHandle` '*') a whole
+// account, and the inbox version stays one counter per (user, domain).
 import type {RemoteSQL} from 'remote-sql';
 import {
 	membersOfConversationID,
+	sameMember,
 	type Address,
 	type Conversation,
 	type InboxSettings,
+	type Member,
 	type Message,
 	type MessageToSend,
 } from '@missiv/common';
 import {MissivError} from '../../errors.js';
-import type {AppendResult, ConversationKey, ConversationStore, Inbox, InboxChanges, InboxUpdate} from '../ports.js';
+import type {
+	AppendResult,
+	BlockTarget,
+	ConversationKey,
+	ConversationStore,
+	Inbox,
+	InboxChanges,
+	InboxUpdate,
+} from '../ports.js';
 import type {ConversationStatus} from '@missiv/common';
 
 /** Inbox.status as stored. */
@@ -43,6 +57,30 @@ const STATUS_VALUE: Record<ConversationStatus, InboxStatus> = {
 /** Above every seq and every timestamp: the open end of a page. */
 const MAX_INTEGER = Number.MAX_SAFE_INTEGER;
 
+/** `Blocks.blockedHandle` of an account block: every handle of the account (never a handle, which has no `*`). */
+export const ACCOUNT_BLOCK = '*';
+
+/**
+ * The cursor of a conversation list: `<lastMessageAt>:<conversationID>:<handle>`
+ * of the page's last item, its position in the index (a list of every handle
+ * may hold two rows of one conversation, one per handle), so the next page
+ * starts right after it however many items share its time. Neither a
+ * conversationID nor a handle holds `:`.
+ */
+export function formatConversationCursor(row: {lastMessageAt: number; conversationID: string; handle: string}): string {
+	return `${row.lastMessageAt}:${row.conversationID}:${row.handle}`;
+}
+
+/** The position a conversation-list cursor names; `invalid_request` for a malformed one. */
+export function parseConversationCursor(cursor: string): [number, string, string] {
+	const parts = cursor.split(':');
+	const time = Number(parts[0]);
+	if (parts.length !== 3 || parts[0] === '' || !Number.isInteger(time)) {
+		throw new MissivError('invalid_request', 'malformed cursor');
+	}
+	return [time, parts[1], parts[2]];
+}
+
 type MessageRow = {
 	domain: string;
 	namespace: string;
@@ -50,6 +88,7 @@ type MessageRow = {
 	seq: number;
 	messageID: string;
 	sender: Address;
+	senderHandle: string;
 	senderKeyRef: `0x${string}`;
 	scheme: 'clear' | 'pairwise-v1';
 	keyID: string | null;
@@ -66,6 +105,7 @@ function formatMessage(row: MessageRow): Message {
 		conversationID: row.conversationID,
 		messageID: row.messageID,
 		sender: row.sender,
+		senderHandle: row.senderHandle,
 		senderKeyRef: row.senderKeyRef,
 		scheme: row.scheme,
 		keyID: row.keyID,
@@ -82,9 +122,10 @@ function formatMessage(row: MessageRow): Message {
  * the row's `lastSeq` (idempotent and monotonic, ADR-0006). An update can only
  * promote the status to accepted (the sender's own message) and only raise
  * `lastReadSeq`; the recipient's update carries `unaccepted` and 0, so it moves
- * neither.
+ * neither (a message between two handles of one account carries `accepted`
+ * for the recipient's row, never a request, and 0).
  */
-const INBOX_UPSERT = `ON CONFLICT (user, domain, namespace, conversationID) DO UPDATE SET
+const INBOX_UPSERT = `ON CONFLICT (user, handle, domain, namespace, conversationID) DO UPDATE SET
 	status = CASE WHEN excluded.status = ${InboxStatus.Accepted} THEN ${InboxStatus.Accepted} ELSE Inbox.status END,
 	lastSeq = excluded.lastSeq,
 	lastReadSeq = MAX(Inbox.lastReadSeq, excluded.lastReadSeq),
@@ -92,7 +133,7 @@ const INBOX_UPSERT = `ON CONFLICT (user, domain, namespace, conversationID) DO U
 	version = excluded.version
 	WHERE excluded.lastSeq > Inbox.lastSeq`;
 
-const INBOX_COLUMNS = `(user, domain, namespace, conversationID, status, lastSeq, lastReadSeq, lastMessageAt, version)`;
+const INBOX_COLUMNS = `(user, handle, domain, namespace, conversationID, status, lastSeq, lastReadSeq, lastMessageAt, version)`;
 
 /**
  * The next inbox version of (`user`, `domain`), the SQL parameters naming them:
@@ -109,11 +150,14 @@ export class SQLConversationStore implements ConversationStore {
 
 	async append(
 		message: MessageToSend,
-		members: {sender: Address; recipient: Address},
+		members: {sender: Member; recipient: Member},
 		now: number,
 	): Promise<AppendResult> {
 		const {domain, namespace, conversationID, messageID} = message;
+		const {sender, recipient} = members;
 		const key = [domain, namespace, conversationID] as const;
+		// between two handles of one account: never a request, never hidden, never pushed
+		const ownAccount = sender.account === recipient.account;
 		const [before, , , , , after] = await this.db.batch([
 			// 1. a message already stored under this messageID (a retry, or a conflict)
 			this.db
@@ -121,63 +165,75 @@ export class SQLConversationStore implements ConversationStore {
 					`SELECT seq, signature FROM Messages WHERE domain = ?1 AND namespace = ?2 AND conversationID = ?3 AND messageID = ?4`,
 				)
 				.bind(...key, messageID),
-			// 2. the append: the next seq; hidden from the recipient when they blocked
-			// the sender in the domain; nothing when the messageID is stored
+			// 2. the append: the next seq; hidden from the recipient when its account
+			// blocked the sender's account, or the sender as this member, in the
+			// domain; nothing when the messageID is stored
 			this.db
 				.prepare(
-					`INSERT INTO Messages (domain, namespace, conversationID, seq, messageID, sender, senderKeyRef, scheme,
-						keyID, content, signature, serverTimestamp, hiddenFrom)
+					`INSERT INTO Messages (domain, namespace, conversationID, seq, messageID, sender, senderHandle, senderKeyRef,
+						scheme, keyID, content, signature, serverTimestamp, hiddenFrom)
 					SELECT ?1, ?2, ?3,
 						COALESCE((SELECT seq FROM Messages WHERE domain = ?1 AND namespace = ?2 AND conversationID = ?3
 							ORDER BY seq DESC LIMIT 1), 0) + 1,
-						?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-						CASE WHEN EXISTS (SELECT 1 FROM Blocks WHERE domain = ?1 AND user = ?12 AND blocked = ?5) THEN ?12 ELSE NULL END
+						?4, ?5, ?13, ?6, ?7, ?8, ?9, ?10, ?11,
+						CASE WHEN EXISTS (SELECT 1 FROM Blocks WHERE domain = ?1 AND user = ?12 AND blocked = ?5
+							AND blockedHandle IN ('${ACCOUNT_BLOCK}', ?13)) THEN ?12 ELSE NULL END
 					WHERE true
 					ON CONFLICT (domain, namespace, conversationID, messageID) DO NOTHING`,
 				)
 				.bind(
 					...key,
 					messageID,
-					members.sender,
+					sender.account,
 					message.senderKeyRef,
 					message.scheme,
 					message.keyID,
 					message.content,
 					message.signature,
 					now,
-					members.recipient,
+					recipient.account,
+					sender.handle,
 				),
 			// 3. the sender's inbox row: accepted, read up to its own message
 			this.db
 				.prepare(
 					`INSERT INTO Inbox ${INBOX_COLUMNS}
-					SELECT ?5, domain, namespace, conversationID, ${InboxStatus.Accepted}, seq, seq, serverTimestamp,
+					SELECT ?5, ?7, domain, namespace, conversationID, ${InboxStatus.Accepted}, seq, seq, serverTimestamp,
 						${nextVersion('?5', '?1')} FROM Messages
 					WHERE domain = ?1 AND namespace = ?2 AND conversationID = ?3 AND messageID = ?4 AND signature = ?6
 					${INBOX_UPSERT}`,
 				)
-				.bind(...key, messageID, members.sender, message.signature),
-			// 4. the recipient's, unless the message is hidden from them
+				.bind(...key, messageID, sender.account, message.signature, sender.handle),
+			// 4. the recipient's, unless the message is hidden from them: a request,
+			// or accepted (unread) from another handle of the same account
 			this.db
 				.prepare(
 					`INSERT INTO Inbox ${INBOX_COLUMNS}
-					SELECT ?5, domain, namespace, conversationID, ${InboxStatus.Unaccepted}, seq, 0, serverTimestamp,
+					SELECT ?5, ?7, domain, namespace, conversationID, ?8, seq, 0, serverTimestamp,
 						${nextVersion('?5', '?1')} FROM Messages
 					WHERE domain = ?1 AND namespace = ?2 AND conversationID = ?3 AND messageID = ?4 AND signature = ?6
 						AND hiddenFrom IS NULL
 					${INBOX_UPSERT}`,
 				)
-				.bind(...key, messageID, members.recipient, message.signature),
-			// 5. the sender's block of the recipient in the domain, lifted by this
-			// message when it was set before it (an older message retried after a
-			// newer block lifts nothing; nothing on a conflict)
+				.bind(
+					...key,
+					messageID,
+					recipient.account,
+					message.signature,
+					recipient.handle,
+					ownAccount ? InboxStatus.Accepted : InboxStatus.Unaccepted,
+				),
+			// 5. the sender's block of the recipient member in the domain, lifted by
+			// this message when it was set before it (an older message retried after
+			// a newer block lifts nothing; nothing on a conflict; an account block is
+			// lifted only by unblock, ADR-0008)
 			this.db
 				.prepare(
-					`DELETE FROM Blocks WHERE domain = ?1 AND user = ?5 AND blocked = ?7
+					`DELETE FROM Blocks WHERE domain = ?1 AND user = ?5 AND blocked = ?7 AND blockedHandle = ?8
 					AND timestamp <= (SELECT serverTimestamp FROM Messages
 						WHERE domain = ?1 AND namespace = ?2 AND conversationID = ?3 AND messageID = ?4 AND signature = ?6)`,
 				)
-				.bind(...key, messageID, members.sender, message.signature, members.recipient),
+				.bind(...key, messageID, sender.account, message.signature, recipient.account, recipient.handle),
 			// 6. what is stored, with the recipient's app origin (their current key set's) for the push
 			this.db
 				.prepare(
@@ -186,7 +242,7 @@ export class SQLConversationStore implements ConversationStore {
 					LEFT JOIN KeySets k ON k.domain = d.domain AND k.keyRef = d.keyRef AND k.user = d.user
 					WHERE m.domain = ?1 AND m.namespace = ?2 AND m.conversationID = ?3 AND m.messageID = ?4`,
 				)
-				.bind(...key, messageID, members.recipient),
+				.bind(...key, messageID, recipient.account),
 		]);
 		const stored = after.results[0] as (MessageRow & {recipientAppOrigin: string | null}) | undefined;
 		if (!stored) {
@@ -204,8 +260,8 @@ export class SQLConversationStore implements ConversationStore {
 			message: formatMessage(stored),
 			...(hiddenFrom ? {hiddenFrom} : {}),
 			pushTo:
-				!hiddenFrom && stored.recipientAppOrigin
-					? [{address: members.recipient, appOrigin: stored.recipientAppOrigin}]
+				!hiddenFrom && !ownAccount && stored.recipientAppOrigin
+					? [{address: recipient.account, handle: recipient.handle, appOrigin: stored.recipientAppOrigin}]
 					: [],
 			pendingInboxUpdates: [],
 		};
@@ -241,6 +297,7 @@ export class SQLConversationStore implements ConversationStore {
 
 type InboxRow = {
 	user: Address;
+	handle: string;
 	domain: string;
 	namespace: string;
 	conversationID: string;
@@ -270,6 +327,7 @@ function formatConversation(row: InboxRow): Conversation {
 		domain: row.domain,
 		namespace: row.namespace,
 		conversationID: row.conversationID,
+		handle: row.handle,
 		members: membersOfConversationID(row.conversationID) ?? [],
 		status: STATUS_OF[Number(row.status) as InboxStatus],
 		lastSeq: Number(row.lastSeq),
@@ -278,23 +336,6 @@ function formatConversation(row: InboxRow): Conversation {
 		lastMessageAt: Number(row.lastMessageAt),
 		version: Number(row.version),
 	};
-}
-
-/**
- * The cursor of a conversation list: `<lastMessageAt>:<conversationID>` of the
- * page's last item, its position in the index, so the next page starts right
- * after it however many items share its time.
- */
-function parseCursor(cursor: string | undefined): [number, string] {
-	if (cursor === undefined) {
-		return [MAX_INTEGER, ''];
-	}
-	const separator = cursor.indexOf(':');
-	const time = Number(cursor.slice(0, separator));
-	if (separator < 0 || !Number.isInteger(time)) {
-		throw new MissivError('invalid_request', 'malformed cursor');
-	}
-	return [time, cursor.slice(separator + 1)];
 }
 
 /**
@@ -316,15 +357,16 @@ export class SQLInbox implements Inbox {
 	async update(update: InboxUpdate): Promise<void> {
 		await this.db
 			.prepare(
-				`INSERT INTO Inbox ${INBOX_COLUMNS} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${nextVersion('?1', '?2')})
+				`INSERT INTO Inbox ${INBOX_COLUMNS} VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ${nextVersion('?1', '?3')})
 				${INBOX_UPSERT}`,
 			)
 			.bind(
 				update.user,
+				update.handle,
 				update.domain,
 				update.namespace,
 				update.conversationID,
-				update.own ? InboxStatus.Accepted : InboxStatus.Unaccepted,
+				update.own || update.accepted ? InboxStatus.Accepted : InboxStatus.Unaccepted,
 				update.seq,
 				update.own ? update.seq : 0,
 				update.lastMessageAt,
@@ -350,106 +392,146 @@ export class SQLInbox implements Inbox {
 		return inboxChangesOf(results.map(formatConversation), version, page.limit);
 	}
 
-	async getConversation(user: Address, key: ConversationKey): Promise<Conversation | undefined> {
+	async getConversations(user: Address, key: ConversationKey): Promise<Conversation[]> {
 		const {results} = await this.db
-			.prepare(`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4`)
+			.prepare(
+				`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4 ORDER BY handle`,
+			)
 			.bind(user, key.domain, key.namespace, key.conversationID)
 			.all<InboxRow>();
-		return results[0] ? formatConversation(results[0]) : undefined;
+		return results.map(formatConversation);
 	}
 
 	async listConversations(
 		user: Address,
 		scope: {domain: string; namespace: string},
-		page: {status?: ConversationStatus; before?: string; limit: number},
+		page: {status?: ConversationStatus; handle?: string; before?: string; limit: number},
 	): Promise<{conversations: Conversation[]; cursor?: string}> {
-		const [time, conversationID] = parseCursor(page.before);
-		// two statements, so each one walks its index in order (idx_inbox_by_status, idx_inbox_all)
+		const [time, conversationID, handle] =
+			page.before === undefined ? [MAX_INTEGER, '', ''] : parseConversationCursor(page.before);
+		// one statement per list, so each walks its index in order (idx_inbox_by_status, idx_inbox_all,
+		// idx_inbox_handle_by_status, idx_inbox_handle_all)
+		const status = page.status === undefined ? '' : `AND status = ${STATUS_VALUE[page.status]}`;
 		const statement =
-			page.status === undefined
+			page.handle === undefined
 				? this.db
 						.prepare(
-							`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3
-							AND (lastMessageAt, conversationID) < (?4, ?5)
-							ORDER BY lastMessageAt DESC, conversationID DESC LIMIT ?6`,
+							`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3 ${status}
+							AND (lastMessageAt, conversationID, handle) < (?4, ?5, ?6)
+							ORDER BY lastMessageAt DESC, conversationID DESC, handle DESC LIMIT ?7`,
 						)
-						.bind(user, scope.domain, scope.namespace, time, conversationID, page.limit + 1)
+						.bind(user, scope.domain, scope.namespace, time, conversationID, handle, page.limit + 1)
 				: this.db
 						.prepare(
-							`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND status = ?7
+							`${INBOX_SELECT} WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND handle = ?6 ${status}
 							AND (lastMessageAt, conversationID) < (?4, ?5)
-							ORDER BY lastMessageAt DESC, conversationID DESC LIMIT ?6`,
+							ORDER BY lastMessageAt DESC, conversationID DESC LIMIT ?7`,
 						)
-						.bind(user, scope.domain, scope.namespace, time, conversationID, page.limit + 1, STATUS_VALUE[page.status]);
+						.bind(user, scope.domain, scope.namespace, time, conversationID, page.handle, page.limit + 1);
 		const {results} = await statement.all<InboxRow>();
 		const rows = results.slice(0, page.limit);
 		const conversations = rows.map(formatConversation);
 		if (results.length > page.limit) {
 			const last = rows[rows.length - 1];
-			return {conversations, cursor: `${last.lastMessageAt}:${last.conversationID}`};
+			return {
+				conversations,
+				cursor: formatConversationCursor({
+					lastMessageAt: Number(last.lastMessageAt),
+					conversationID: last.conversationID,
+					handle: last.handle,
+				}),
+			};
 		}
 		return {conversations};
 	}
 
-	async accept(user: Address, key: ConversationKey): Promise<void> {
+	async accept(member: Member, key: ConversationKey): Promise<void> {
 		await this.db
 			.prepare(
 				`UPDATE Inbox SET status = ${InboxStatus.Accepted}, version = ${nextVersion('?1', '?2')}
-				WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4
+				WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4 AND handle = ?5
 					AND status <> ${InboxStatus.Accepted}`,
 			)
-			.bind(user, key.domain, key.namespace, key.conversationID)
+			.bind(member.account, key.domain, key.namespace, key.conversationID, member.handle)
 			.all();
 	}
 
-	async reject(user: Address, key: ConversationKey, other: Address, now: number): Promise<void> {
-		await this.db.batch([
+	async reject(member: Member, key: ConversationKey, other: Member, now: number): Promise<void> {
+		const statements = [
 			this.db
 				.prepare(
 					`UPDATE Inbox SET status = ${InboxStatus.Rejected}, version = ${nextVersion('?1', '?2')}
-					WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4
+					WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4 AND handle = ?5
 						AND status <> ${InboxStatus.Rejected}`,
 				)
-				.bind(user, key.domain, key.namespace, key.conversationID),
-			this.db
-				.prepare(`INSERT OR IGNORE INTO Blocks (domain, user, blocked, timestamp) VALUES (?1, ?2, ?3, ?4)`)
-				.bind(key.domain, user, other, now),
-		]);
+				.bind(member.account, key.domain, key.namespace, key.conversationID, member.handle),
+		];
+		// an account never blocks itself: rejecting its own other handle only moves the row
+		if (other.account !== member.account) {
+			statements.push(this.blockStatement(member.account, key.domain, other, now));
+		}
+		await this.db.batch(statements);
 	}
 
-	async unblock(user: Address, domain: string, blocked: Address): Promise<void> {
-		await this.db
-			.prepare(`DELETE FROM Blocks WHERE domain = ?1 AND user = ?2 AND blocked = ?3`)
-			.bind(domain, user, blocked)
-			.all();
+	async block(user: Address, domain: string, target: BlockTarget, now: number): Promise<void> {
+		if (target.account === user) {
+			throw new MissivError('invalid_request', 'an account cannot block itself');
+		}
+		await this.blockStatement(user, domain, target, now).all();
 	}
 
-	async markRead(user: Address, key: ConversationKey, seq: number): Promise<void> {
+	private blockStatement(user: Address, domain: string, target: BlockTarget, now: number) {
+		return this.db
+			.prepare(
+				`INSERT OR IGNORE INTO Blocks (domain, user, blocked, blockedHandle, timestamp) VALUES (?1, ?2, ?3, ?4, ?5)`,
+			)
+			.bind(domain, user, target.account, target.handle ?? ACCOUNT_BLOCK, now);
+	}
+
+	async unblock(user: Address, domain: string, target: BlockTarget): Promise<void> {
+		await (
+			target.handle === undefined
+				? this.db
+						.prepare(`DELETE FROM Blocks WHERE domain = ?1 AND user = ?2 AND blocked = ?3`)
+						.bind(domain, user, target.account)
+				: this.db
+						.prepare(`DELETE FROM Blocks WHERE domain = ?1 AND user = ?2 AND blocked = ?3 AND blockedHandle = ?4`)
+						.bind(domain, user, target.account, target.handle)
+		).all();
+	}
+
+	async markRead(member: Member, key: ConversationKey, seq: number): Promise<void> {
 		const reader = `(SELECT lastReadSeq FROM Inbox r
-			WHERE r.user = ?1 AND r.domain = ?2 AND r.namespace = ?3 AND r.conversationID = ?4)`;
-		const other = membersOfConversationID(key.conversationID)?.find(
-			(member) => member.toLowerCase() !== user.toLowerCase(),
-		);
+			WHERE r.user = ?1 AND r.domain = ?2 AND r.namespace = ?3 AND r.conversationID = ?4 AND r.handle = ?6)`;
+		const other = membersOfConversationID(key.conversationID)?.find((candidate) => !sameMember(candidate, member));
 		await this.db.batch([
 			this.db
 				.prepare(
 					`UPDATE Inbox SET lastReadSeq = MIN(?5, lastSeq), version = ${nextVersion('?1', '?2')}
-					WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4
+					WHERE user = ?1 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4 AND handle = ?6
 						AND MIN(?5, lastSeq) > lastReadSeq`,
 				)
-				.bind(user, key.domain, key.namespace, key.conversationID, seq),
+				.bind(member.account, key.domain, key.namespace, key.conversationID, seq, member.handle),
 			// the read receipt: the reader's read point (moved or not) to the other
-			// member's row, when both share read receipts; raised only, at most
-			// that row's lastSeq (a message hidden from the other member is not one it
-			// may learn of)
+			// member's row, when both accounts share read receipts; raised only, at
+			// most that row's lastSeq (a message hidden from the other member is not
+			// one it may learn of)
 			this.db
 				.prepare(
 					`UPDATE Inbox SET otherReadSeq = MIN(${reader}, lastSeq), version = ${nextVersion('?5', '?2')}
-					WHERE user = ?5 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4
+					WHERE user = ?5 AND domain = ?2 AND namespace = ?3 AND conversationID = ?4 AND handle = ?7
 						AND NOT EXISTS (SELECT 1 FROM InboxSettings WHERE user IN (?1, ?5) AND domain = ?2 AND readReceipts = 0)
 						AND MIN(${reader}, lastSeq) > otherReadSeq`,
 				)
-				.bind(user, key.domain, key.namespace, key.conversationID, other ?? ''),
+				.bind(
+					member.account,
+					key.domain,
+					key.namespace,
+					key.conversationID,
+					other?.account ?? '',
+					member.handle,
+					other?.handle ?? '',
+				),
 		]);
 	}
 

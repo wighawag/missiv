@@ -5,6 +5,7 @@ import {requireAccount, setup} from '../../setup.js';
 import {MissivError, validateJSON} from '../../errors.js';
 import {
 	keyRefsOfPairwiseKeyID,
+	memberOf,
 	MESSAGE_ID_WINDOW_MS,
 	ulidTime,
 	verifyMessage,
@@ -21,7 +22,10 @@ export function getMessagesAPI<CustomEnv extends Env>(options: RouteOptions<Cust
 		/**
 		 * Send a message (ADR-0006 "Sending"): the session token (HMAC, no read)
 		 * names the sender's account and key set, which must be the message's
-		 * `sender` and `senderKeyRef`; the message's signature must verify against
+		 * `sender` and `senderKeyRef`; (`sender`, `senderHandle`) must be one of
+		 * the two members the conversationID names (ADR-0008: the other is the
+		 * recipient, maybe another handle of the same account; missiv never
+		 * proves a handle, the reader's app does); the message's signature must verify against
 		 * that key set, which must still be the sender's current one (one directory
 		 * read); its messageID's time must be within `MESSAGE_ID_WINDOW_MS` of the
 		 * server's clock (else `stale`, with the server's time). Nothing is stored
@@ -47,7 +51,8 @@ export function getMessagesAPI<CustomEnv extends Env>(options: RouteOptions<Cust
 			if (message.senderKeyRef !== keyRef) {
 				throw new MissivError('forbidden', 'the message names another key set than the session');
 			}
-			const recipient = otherMemberOf(message.conversationID, account);
+			const sender = memberOf(account, message.senderHandle);
+			const recipient = otherMemberOf(message.conversationID, sender);
 			if (message.scheme === 'pairwise-v1' && !keyRefsOfPairwiseKeyID(message.keyID).includes(message.senderKeyRef)) {
 				throw new MissivError('invalid_request', "a pairwise-v1 keyID names the sender's key set");
 			}
@@ -66,7 +71,7 @@ export function getMessagesAPI<CustomEnv extends Env>(options: RouteOptions<Cust
 				throw new MissivError('forbidden', "the message's signature does not verify against its sender's key set");
 			}
 
-			const result = await stores.conversations.append(message, {sender: account, recipient}, now);
+			const result = await stores.conversations.append(message, {sender, recipient}, now);
 			if (result.status === 'conflict') {
 				throw new MissivError('conflict', 'another message is stored under this messageID');
 			}
@@ -78,7 +83,7 @@ export function getMessagesAPI<CustomEnv extends Env>(options: RouteOptions<Cust
 				// the live frames to both members' sockets and the push to the recipient
 				// (not one who blocked the sender), after the response, from the
 				// recipients the append loaded
-				const delivered = deliverAppended(options, env as CustomEnv, stores, result, {sender: account, recipient});
+				const delivered = deliverAppended(options, env as CustomEnv, stores, result, {sender, recipient});
 				if (options.waitUntil) {
 					options.waitUntil(c, delivered);
 				}

@@ -69,10 +69,18 @@
 //   this object's storage and an unchanged poll is one indexed read. Polling
 //   still costs a Worker and a Durable Object request each time, which a
 //   hibernated socket does not: the socket stays the cheaper transport here.
-//   An object made before the version numbers its rows by rowid (`migrate`).
+// - Members are (account, handle) pairs (ADR-0008): this user's rows are keyed
+//   by (handle, namespace, conversationID), two in a conversation between two
+//   of its own handles, and so are its read receipts. Its blocks name a member
+//   (`blocked`, `blockedHandle`) or, with `blockedHandle` '*', a whole account,
+//   and a Conversation object's copy is the effective state for its other
+//   member (an account block or that member's). Every change of the block list
+//   takes the next `blockVersion` of this object (its one writer, so the
+//   versions order every change), and is propagated to each shared
+//   conversation with an account it names. A read receipt between two of its
+//   own handles is applied here, never sent to itself.
 import {DurableObject} from 'cloudflare:workers';
 import {
-	conversationIDOf,
 	HEARTBEAT_PING,
 	HEARTBEAT_PONG,
 	INBOX_CLOSE_SESSION_EXPIRED,
@@ -82,17 +90,22 @@ import {
 	INBOX_WS_PROTOCOL,
 	membersOfConversationID,
 	readInboxClientFrame,
+	sameMember,
 	type Address,
 	type Conversation,
 	type ConversationStatus,
 	type InboxServerFrame,
 	type InboxSettings,
+	type Member,
 	type Message,
 } from '@missiv/common';
 import {
+	ACCOUNT_BLOCK,
 	answerSync,
+	formatConversationCursor,
 	inboxChangesOf,
 	inboxWelcomeFrame,
+	type BlockTarget,
 	type ConversationKey,
 	type InboxChanges,
 	type InboxUpdate,
@@ -129,48 +142,56 @@ export const SESSION_CLAIMS_HEADER = 'X-Missiv-Session-Claims';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS inbox (
+	handle TEXT NOT NULL,
 	namespace TEXT NOT NULL,
 	conversationID TEXT NOT NULL,
 	status INTEGER NOT NULL,
 	lastSeq INTEGER NOT NULL,
 	lastReadSeq INTEGER NOT NULL,
 	lastMessageAt INTEGER NOT NULL,
-	version INTEGER NOT NULL DEFAULT 0,
+	version INTEGER NOT NULL,
 	otherReadSeq INTEGER NOT NULL DEFAULT 0,
-	PRIMARY KEY (namespace, conversationID)
+	PRIMARY KEY (handle, namespace, conversationID)
 );
 CREATE TABLE IF NOT EXISTS early_receipts (
+	handle TEXT NOT NULL,
 	namespace TEXT NOT NULL,
 	conversationID TEXT NOT NULL,
 	seq INTEGER NOT NULL,
-	PRIMARY KEY (namespace, conversationID)
+	PRIMARY KEY (handle, namespace, conversationID)
 );
 CREATE TABLE IF NOT EXISTS receipts (
+	handle TEXT NOT NULL,
 	namespace TEXT NOT NULL,
 	conversationID TEXT NOT NULL,
 	seq INTEGER NOT NULL,
 	sentSeq INTEGER NOT NULL,
 	attempts INTEGER NOT NULL,
 	nextAttemptAt INTEGER NOT NULL,
-	PRIMARY KEY (namespace, conversationID)
+	PRIMARY KEY (handle, namespace, conversationID)
 );
-CREATE INDEX IF NOT EXISTS inbox_all ON inbox (namespace, lastMessageAt DESC, conversationID DESC);
-CREATE INDEX IF NOT EXISTS inbox_by_status ON inbox (namespace, status, lastMessageAt DESC, conversationID DESC);
+CREATE INDEX IF NOT EXISTS inbox_all ON inbox (namespace, lastMessageAt DESC, conversationID DESC, handle DESC);
+CREATE INDEX IF NOT EXISTS inbox_by_status ON inbox (namespace, status, lastMessageAt DESC, conversationID DESC, handle DESC);
+CREATE INDEX IF NOT EXISTS inbox_handle_all ON inbox (namespace, handle, lastMessageAt DESC, conversationID DESC);
+CREATE INDEX IF NOT EXISTS inbox_handle_by_status ON inbox (namespace, handle, status, lastMessageAt DESC, conversationID DESC);
+CREATE INDEX IF NOT EXISTS inbox_version ON inbox (version);
 CREATE TABLE IF NOT EXISTS blocks (
-	blocked TEXT PRIMARY KEY,
-	blocking INTEGER NOT NULL,
-	version INTEGER NOT NULL,
-	timestamp INTEGER NOT NULL
+	blocked TEXT NOT NULL,
+	blockedHandle TEXT NOT NULL,
+	timestamp INTEGER NOT NULL,
+	PRIMARY KEY (blocked, blockedHandle)
 );
 CREATE TABLE IF NOT EXISTS shared (
 	namespace TEXT NOT NULL,
 	conversationID TEXT NOT NULL,
+	otherAccount TEXT NOT NULL,
+	otherHandle TEXT NOT NULL,
 	PRIMARY KEY (namespace, conversationID)
 );
+CREATE INDEX IF NOT EXISTS shared_by_account ON shared (otherAccount);
 CREATE TABLE IF NOT EXISTS propagations (
 	namespace TEXT NOT NULL,
 	conversationID TEXT NOT NULL,
-	blocked TEXT NOT NULL,
 	blocking INTEGER NOT NULL,
 	version INTEGER NOT NULL,
 	attempts INTEGER NOT NULL,
@@ -181,9 +202,6 @@ CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );`;
-
-/** The index of the inbox version, made once the column exists (an object made before it gets it in `migrate`). */
-const VERSION_INDEX = `CREATE INDEX IF NOT EXISTS inbox_version ON inbox (version)`;
 
 /** The next inbox version: one more than the highest row's (`inbox_version`), in the statement that changes the row. */
 const NEXT_VERSION = `(SELECT COALESCE(MAX(version), 0) + 1 FROM inbox)`;
@@ -206,6 +224,7 @@ const STATUS_VALUE: Record<ConversationStatus, InboxStatus> = {
 };
 
 type InboxRow = {
+	handle: string;
 	namespace: string;
 	conversationID: string;
 	status: InboxStatus;
@@ -216,8 +235,9 @@ type InboxRow = {
 	otherReadSeq: number;
 };
 
-/** A read receipt to send to the other member's Inbox object: pending while `seq > sentSeq`. */
+/** A read receipt of this user's row of `handle` to send to the other member's Inbox object: pending while `seq > sentSeq`. */
 type ReceiptRow = {
+	handle: string;
 	namespace: string;
 	conversationID: string;
 	seq: number;
@@ -229,10 +249,10 @@ type ReceiptRow = {
 /** The settings of a user who set none (as `DEFAULT_INBOX_SETTINGS` on SQL). */
 const DEFAULT_SETTINGS: InboxSettings = {readReceipts: true};
 
+/** The effective block state of a shared conversation's other member, to propagate to its Conversation object. */
 type PropagationRow = {
 	namespace: string;
 	conversationID: string;
-	blocked: Address;
 	blocking: number;
 	version: number;
 	attempts: number;
@@ -240,9 +260,9 @@ type PropagationRow = {
 };
 
 /** The upsert of a row, applied only above its `lastSeq` (idempotent and monotonic, ADR-0006), as `SQLInbox`'s. */
-const UPSERT = `INSERT INTO inbox (namespace, conversationID, status, lastSeq, lastReadSeq, lastMessageAt, version)
-	VALUES (?, ?, ?, ?, ?, ?, ${NEXT_VERSION})
-	ON CONFLICT (namespace, conversationID) DO UPDATE SET
+const UPSERT = `INSERT INTO inbox (handle, namespace, conversationID, status, lastSeq, lastReadSeq, lastMessageAt, version)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ${NEXT_VERSION})
+	ON CONFLICT (handle, namespace, conversationID) DO UPDATE SET
 	status = CASE WHEN excluded.status = ${InboxStatus.Accepted} THEN ${InboxStatus.Accepted} ELSE inbox.status END,
 	lastSeq = excluded.lastSeq,
 	lastReadSeq = MAX(inbox.lastReadSeq, excluded.lastReadSeq),
@@ -264,22 +284,8 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		super(ctx, env);
 		this.sql = ctx.storage.sql;
 		this.sql.exec(SCHEMA);
-		this.migrate();
 		// the heartbeat, answered without waking this object
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(HEARTBEAT_PING, HEARTBEAT_PONG));
-	}
-
-	/** An object made before the inbox version gets its column, each row numbered by its rowid (unique, above 0). */
-	private migrate() {
-		const columns = this.sql.exec<{name: string}>(`PRAGMA table_info(inbox)`).toArray();
-		if (!columns.some((column) => column.name === 'version')) {
-			this.sql.exec(`ALTER TABLE inbox ADD COLUMN version INTEGER NOT NULL DEFAULT 0`);
-			this.sql.exec(`UPDATE inbox SET version = rowid`);
-		}
-		if (!columns.some((column) => column.name === 'otherReadSeq')) {
-			this.sql.exec(`ALTER TABLE inbox ADD COLUMN otherReadSeq INTEGER NOT NULL DEFAULT 0`);
-		}
-		this.sql.exec(VERSION_INDEX);
 	}
 
 	/** The Conversation object of `key` (a seam for tests). */
@@ -297,44 +303,48 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 	// ------------------------------------------------------------------------------------------------
 
 	/**
-	 * An inbox update from a Conversation object, with its message: applied when
-	 * its seq is above the row's `lastSeq`, then the message and the row pushed to
-	 * the user's sockets; refused when the update is another member's and this
-	 * user blocks them. The user's own update, of a message stored after this
-	 * user blocked the other member, lifts the block.
+	 * An inbox update from a Conversation object, with its message: applied to
+	 * the row of the update's handle when its seq is above the row's `lastSeq`,
+	 * then the message and the row pushed to the user's sockets; refused when
+	 * the update is another member's and this user blocks them (their account,
+	 * or them as that member). The user's own update, of a message stored after
+	 * this user blocked the other member as that member, lifts that block (never
+	 * an account block, ADR-0008).
 	 */
 	async apply(owner: InboxOwner, update: InboxUpdate, message?: Message): Promise<InboxApplyAnswer> {
 		this.remember(owner);
 		const key = conversationKeyOf(update);
-		this.share(key);
-		const other = this.otherMember(key.conversationID);
-		const block = other ? this.block(other) : undefined;
-		if (!update.own && block?.blocking) {
-			return {blocked: true, version: block.version};
+		const other = this.otherMember(key.conversationID, update.handle);
+		const foreign = other && other.account !== this.owner!.user ? other : undefined;
+		if (foreign) {
+			this.share(key, foreign);
+		}
+		if (!update.own && foreign && this.blocking(foreign)) {
+			return {blocked: true, version: this.blockVersion()};
 		}
 		this.upsert(update);
 		const frames: InboxServerFrame[] = message ? [{type: 'message', message}] : [];
-		const row = this.row(key);
+		const row = this.row(update.handle, key);
 		if (row) {
 			frames.push({type: 'conversation', conversation: row});
 		}
 		this.publish(frames);
-		if (update.own && other && block?.blocking && update.lastMessageAt >= block.timestamp) {
-			await this.changeBlock(owner, other, false, block.version + 1, Date.now());
+		const block = foreign ? this.blockOf(foreign.account, foreign.handle) : undefined;
+		if (update.own && foreign && block && update.lastMessageAt >= block.timestamp) {
+			await this.changeBlocks(owner, foreign.account, () => this.deleteBlock(foreign.account, foreign.handle));
 		}
 		return {blocked: false};
 	}
 
-	/** This user's block state of `other`, for a Conversation object before its first append (which then shares it). */
+	/** This user's block state of the member `other`, for a Conversation object before its first append (which then shares it). */
 	async blockState(
 		owner: InboxOwner,
 		key: ConversationKey,
-		other: Address,
+		other: Member,
 	): Promise<{blocking: boolean; version: number}> {
 		this.remember(owner);
-		this.share(conversationKeyOf(key));
-		const block = this.block(other);
-		return {blocking: !!block?.blocking, version: block?.version ?? 0};
+		this.share(conversationKeyOf(key), other);
+		return {blocking: this.blocking(other), version: this.blockVersion()};
 	}
 
 	// ------------------------------------------------------------------------------------------------
@@ -370,37 +380,41 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		);
 	}
 
-	async getConversation(owner: InboxOwner, key: ConversationKey): Promise<Conversation | undefined> {
+	/** The user's rows of a conversation: one per handle it is a member as. */
+	async getConversations(owner: InboxOwner, key: ConversationKey): Promise<Conversation[]> {
 		this.remember(owner);
-		return this.row(key);
+		return this.rows(key);
 	}
 
 	async listConversations(
 		owner: InboxOwner,
 		scope: {domain: string; namespace: string},
 		/** `before`: the position after which the page starts, the Worker's parse of the cursor (`parseConversationCursor`) */
-		page: {status?: ConversationStatus; before?: [number, string]; limit: number},
+		page: {status?: ConversationStatus; handle?: string; before?: [number, string, string]; limit: number},
 	): Promise<{conversations: Conversation[]; cursor?: string}> {
 		this.remember(owner);
-		const [time, conversationID] = page.before ?? [Number.MAX_SAFE_INTEGER, ''];
+		const [time, conversationID, handle] = page.before ?? [Number.MAX_SAFE_INTEGER, '', ''];
+		const status = page.status === undefined ? '' : `AND status = ${STATUS_VALUE[page.status]}`;
+		// each list walks its index in order (inbox_all, inbox_by_status, inbox_handle_all, inbox_handle_by_status)
 		const rows =
-			page.status === undefined
+			page.handle === undefined
 				? this.sql
 						.exec<InboxRow>(
-							`SELECT * FROM inbox WHERE namespace = ? AND (lastMessageAt, conversationID) < (?, ?)
-							ORDER BY lastMessageAt DESC, conversationID DESC LIMIT ?`,
+							`SELECT * FROM inbox WHERE namespace = ? ${status} AND (lastMessageAt, conversationID, handle) < (?, ?, ?)
+							ORDER BY lastMessageAt DESC, conversationID DESC, handle DESC LIMIT ?`,
 							scope.namespace,
 							time,
 							conversationID,
+							handle,
 							page.limit + 1,
 						)
 						.toArray()
 				: this.sql
 						.exec<InboxRow>(
-							`SELECT * FROM inbox WHERE namespace = ? AND status = ? AND (lastMessageAt, conversationID) < (?, ?)
+							`SELECT * FROM inbox WHERE namespace = ? AND handle = ? ${status} AND (lastMessageAt, conversationID) < (?, ?)
 							ORDER BY lastMessageAt DESC, conversationID DESC LIMIT ?`,
 							scope.namespace,
-							STATUS_VALUE[page.status],
+							page.handle,
 							time,
 							conversationID,
 							page.limit + 1,
@@ -410,73 +424,116 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		const conversations = kept.map((row) => this.format(row));
 		if (rows.length > page.limit) {
 			const last = kept[kept.length - 1];
-			return {conversations, cursor: `${last.lastMessageAt}:${last.conversationID}`};
+			return {
+				conversations,
+				cursor: formatConversationCursor({
+					lastMessageAt: Number(last.lastMessageAt),
+					conversationID: last.conversationID,
+					handle: last.handle,
+				}),
+			};
 		}
 		return {conversations};
 	}
 
-	async accept(owner: InboxOwner, key: ConversationKey): Promise<void> {
+	/** Accept the row of this user's `handle`. */
+	async accept(owner: InboxOwner, key: ConversationKey, handle: string): Promise<void> {
 		this.remember(owner);
 		this.sql.exec(
 			`UPDATE inbox SET status = ${InboxStatus.Accepted}, version = ${NEXT_VERSION}
-			WHERE namespace = ? AND conversationID = ? AND status <> ${InboxStatus.Accepted}`,
+			WHERE handle = ? AND namespace = ? AND conversationID = ? AND status <> ${InboxStatus.Accepted}`,
+			handle,
 			key.namespace,
 			key.conversationID,
 		);
-		this.publishRow(key);
+		this.publishRow(handle, key);
 	}
 
-	/** Reject the conversation and block `other` in the domain: the block reaches every conversation shared with them before this answers. */
-	async reject(owner: InboxOwner, key: ConversationKey, other: Address, now: number): Promise<void> {
+	/**
+	 * Reject the row of this user's `handle` and block the member `other` in
+	 * the domain: the block reaches every conversation shared with them before
+	 * this answers. Between two of this user's own handles, the row only.
+	 */
+	async reject(owner: InboxOwner, key: ConversationKey, handle: string, other: Member, now: number): Promise<void> {
 		this.remember(owner);
-		this.share(conversationKeyOf(key));
 		this.sql.exec(
 			`UPDATE inbox SET status = ${InboxStatus.Rejected}, version = ${NEXT_VERSION}
-			WHERE namespace = ? AND conversationID = ? AND status <> ${InboxStatus.Rejected}`,
+			WHERE handle = ? AND namespace = ? AND conversationID = ? AND status <> ${InboxStatus.Rejected}`,
+			handle,
 			key.namespace,
 			key.conversationID,
 		);
-		const block = this.block(other);
-		if (!block?.blocking) {
-			await this.changeBlock(owner, other, true, (block?.version ?? 0) + 1, now);
+		if (other.account !== owner.user) {
+			this.share(conversationKeyOf(key), other);
+			if (!this.blockOf(other.account, other.handle)) {
+				await this.changeBlocks(owner, other.account, () => this.insertBlock(other.account, other.handle, now));
+			}
 		}
-		this.publishRow(key);
+		this.publishRow(handle, key);
 	}
 
-	async unblock(owner: InboxOwner, blocked: Address): Promise<void> {
+	/** Block a member, or (no `handle`) a whole account; never this user's own. Propagated before this answers. */
+	async block(owner: InboxOwner, target: BlockTarget, now: number): Promise<void> {
 		this.remember(owner);
-		const block = this.block(blocked);
-		if (block?.blocking) {
-			await this.changeBlock(owner, blocked, false, block.version + 1, Date.now());
+		if (target.account === owner.user) {
+			throw new Error('an account cannot block itself');
+		}
+		const handle = target.handle ?? ACCOUNT_BLOCK;
+		if (!this.blockOf(target.account, handle)) {
+			await this.changeBlocks(owner, target.account, () => this.insertBlock(target.account, handle, now));
 		}
 	}
 
-	/** Mark read up to `seq`, then send the read point to the other member's Inbox object when this user shares read receipts. */
-	async markRead(owner: InboxOwner, key: ConversationKey, seq: number): Promise<void> {
+	/** Lift the block of a member, or (no `handle`) every block of the account. Propagated before this answers. */
+	async unblock(owner: InboxOwner, target: BlockTarget): Promise<void> {
+		this.remember(owner);
+		const blocked = this.sql
+			.exec<{
+				n: number;
+			}>(
+				target.handle === undefined
+					? `SELECT count(*) AS n FROM blocks WHERE blocked = ?`
+					: `SELECT count(*) AS n FROM blocks WHERE blocked = ? AND blockedHandle = ?`,
+				...(target.handle === undefined ? [target.account] : [target.account, target.handle]),
+			)
+			.one().n;
+		if (Number(blocked) > 0) {
+			await this.changeBlocks(owner, target.account, () => this.deleteBlock(target.account, target.handle));
+		}
+	}
+
+	/**
+	 * Mark the row of this user's `handle` read up to `seq`, then send the read
+	 * point to the other member's Inbox object when this user shares read
+	 * receipts (or apply it here, between two of this user's own handles).
+	 */
+	async markRead(owner: InboxOwner, key: ConversationKey, handle: string, seq: number): Promise<void> {
 		this.remember(owner);
 		this.sql.exec(
 			`UPDATE inbox SET lastReadSeq = MIN(?, lastSeq), version = ${NEXT_VERSION}
-			WHERE namespace = ? AND conversationID = ? AND MIN(?, lastSeq) > lastReadSeq`,
+			WHERE handle = ? AND namespace = ? AND conversationID = ? AND MIN(?, lastSeq) > lastReadSeq`,
 			seq,
+			handle,
 			key.namespace,
 			key.conversationID,
 			seq,
 		);
-		this.publishRow(key);
-		const row = this.row(key);
-		if (!row || !this.settings().readReceipts || !this.otherMember(key.conversationID)) {
+		this.publishRow(handle, key);
+		const row = this.row(handle, key);
+		if (!row || !this.settings().readReceipts || !this.otherMember(key.conversationID, handle)) {
 			return;
 		}
 		this.sql.exec(
-			`INSERT INTO receipts (namespace, conversationID, seq, sentSeq, attempts, nextAttemptAt) VALUES (?, ?, ?, 0, 0, ?)
-			ON CONFLICT (namespace, conversationID) DO UPDATE SET seq = MAX(receipts.seq, excluded.seq),
+			`INSERT INTO receipts (handle, namespace, conversationID, seq, sentSeq, attempts, nextAttemptAt) VALUES (?, ?, ?, ?, 0, 0, ?)
+			ON CONFLICT (handle, namespace, conversationID) DO UPDATE SET seq = MAX(receipts.seq, excluded.seq),
 				attempts = 0, nextAttemptAt = excluded.nextAttemptAt`,
+			handle,
 			key.namespace,
 			key.conversationID,
 			row.lastReadSeq,
 			Date.now() + 1000,
 		);
-		const receipt = this.receipt(key);
+		const receipt = this.receipt(handle, key);
 		if (receipt && receipt.seq > receipt.sentSeq) {
 			await this.schedule();
 			await this.sendReceipt(owner, receipt);
@@ -486,41 +543,14 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 
 	/**
 	 * A read receipt from the other member's Inbox object: their read point, as
-	 * this row's `otherReadSeq` (raised only; shown at most its `lastSeq`), when
-	 * this user shares read receipts too; acknowledged either way. The version
-	 * moves, and the row is pushed, only when what the row shows changes.
+	 * the `otherReadSeq` of this user's row of `handle` (raised only; shown at
+	 * most its `lastSeq`), when this user shares read receipts too; acknowledged
+	 * either way. The version moves, and the row is pushed, only when what the
+	 * row shows changes.
 	 */
-	async receiveReceipt(owner: InboxOwner, key: ConversationKey, seq: number): Promise<void> {
+	async receiveReceipt(owner: InboxOwner, key: ConversationKey, handle: string, seq: number): Promise<void> {
 		this.remember(owner);
-		if (!this.settings().readReceipts) {
-			return;
-		}
-		const before = this.rawRow(key);
-		if (!before) {
-			// the row is not made yet (this user's update still retried): folded in when it is
-			this.sql.exec(
-				`INSERT INTO early_receipts (namespace, conversationID, seq) VALUES (?, ?, ?)
-				ON CONFLICT (namespace, conversationID) DO UPDATE SET seq = MAX(early_receipts.seq, excluded.seq)`,
-				key.namespace,
-				key.conversationID,
-				seq,
-			);
-			return;
-		}
-		if (seq <= Number(before.otherReadSeq)) {
-			return;
-		}
-		const shows = Math.min(seq, Number(before.lastSeq)) > Math.min(Number(before.otherReadSeq), Number(before.lastSeq));
-		this.sql.exec(
-			`UPDATE inbox SET otherReadSeq = ?${shows ? `, version = ${NEXT_VERSION}` : ''}
-			WHERE namespace = ? AND conversationID = ?`,
-			seq,
-			key.namespace,
-			key.conversationID,
-		);
-		if (shows) {
-			this.publishRow(key);
-		}
+		this.applyReceipt(handle, key, seq);
 	}
 
 	async getSettings(owner: InboxOwner): Promise<InboxSettings> {
@@ -671,7 +701,7 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 						}>,
 				},
 				inbox: {
-					getConversation: async (_user, key) => this.row(key),
+					getConversations: async (_user, key) => this.rows(key),
 					update: async (update) => {
 						await this.apply({domain: claims.domain, user: claims.account}, update);
 					},
@@ -688,36 +718,41 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 	// blocks and their propagation
 	// ------------------------------------------------------------------------------------------------
 
-	private async changeBlock(owner: InboxOwner, other: Address, blocking: boolean, version: number, now: number) {
+	/**
+	 * Change this user's blocks of `account` (`change`, a write of the block
+	 * list), under the next block version, then propagate the effective state
+	 * of every conversation shared with that account (each with one of its
+	 * handles) to its Conversation object, awaited, retried by alarm until each
+	 * acknowledges.
+	 */
+	private async changeBlocks(owner: InboxOwner, account: Address, change: () => void) {
+		change();
+		const version = this.blockVersion() + 1;
 		this.sql.exec(
-			`INSERT INTO blocks (blocked, blocking, version, timestamp) VALUES (?, ?, ?, ?)
-			ON CONFLICT (blocked) DO UPDATE SET blocking = excluded.blocking, version = excluded.version, timestamp = excluded.timestamp`,
-			other,
-			blocking ? 1 : 0,
-			version,
-			now,
+			`INSERT INTO meta (key, value) VALUES ('blockVersion', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+			String(version),
 		);
-		// every conversation with them, in every namespace, that holds a copy of this block state
-		const conversationID = conversationIDOf([owner.user, other]);
-		const namespaces = this.sql
-			.exec<{namespace: string}>(`SELECT namespace FROM shared WHERE conversationID = ?`, conversationID)
+		const shared = this.sql
+			.exec<{
+				namespace: string;
+				conversationID: string;
+				otherHandle: string;
+			}>(`SELECT namespace, conversationID, otherHandle FROM shared WHERE otherAccount = ?`, account)
 			.toArray();
-		const rows: PropagationRow[] = namespaces.map(({namespace}) => ({
-			namespace,
-			conversationID,
-			blocked: other,
-			blocking: blocking ? 1 : 0,
+		const rows: PropagationRow[] = shared.map((conversation) => ({
+			namespace: conversation.namespace,
+			conversationID: conversation.conversationID,
+			blocking: this.blocking({account, handle: conversation.otherHandle}) ? 1 : 0,
 			version,
 			attempts: 0,
 			nextAttemptAt: Date.now() + 1000,
 		}));
 		for (const row of rows) {
 			this.sql.exec(
-				`INSERT OR REPLACE INTO propagations (namespace, conversationID, blocked, blocking, version, attempts, nextAttemptAt)
-				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO propagations (namespace, conversationID, blocking, version, attempts, nextAttemptAt)
+				VALUES (?, ?, ?, ?, ?, ?)`,
 				row.namespace,
 				row.conversationID,
-				row.blocked,
 				row.blocking,
 				row.version,
 				row.attempts,
@@ -790,10 +825,11 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		return this.cachedSettings;
 	}
 
-	private receipt(key: {namespace: string; conversationID: string}): ReceiptRow | undefined {
+	private receipt(handle: string, key: {namespace: string; conversationID: string}): ReceiptRow | undefined {
 		const rows = this.sql
 			.exec<ReceiptRow>(
-				`SELECT * FROM receipts WHERE namespace = ? AND conversationID = ?`,
+				`SELECT * FROM receipts WHERE handle = ? AND namespace = ? AND conversationID = ?`,
+				handle,
 				key.namespace,
 				key.conversationID,
 			)
@@ -801,18 +837,32 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		return rows[0];
 	}
 
-	/** Send a pending read receipt to the other member's Inbox object; on failure, retried by alarm. */
+	/**
+	 * Send a pending read receipt to the other member's Inbox object (or apply
+	 * it here, between two of this user's own handles); on failure, retried by
+	 * alarm.
+	 */
 	private async sendReceipt(owner: InboxOwner, row: ReceiptRow): Promise<void> {
-		const other = this.otherMember(row.conversationID);
+		const other = this.otherMember(row.conversationID, row.handle);
 		if (!other) {
 			return;
 		}
 		const key = {domain: owner.domain, namespace: row.namespace, conversationID: row.conversationID};
 		try {
-			await this.inboxOf(owner.domain, other).receiveReceipt({domain: owner.domain, user: other}, key, row.seq);
+			if (other.account === owner.user) {
+				this.applyReceipt(other.handle, key, row.seq);
+			} else {
+				await this.inboxOf(owner.domain, other.account).receiveReceipt(
+					{domain: owner.domain, user: other.account},
+					key,
+					other.handle,
+					row.seq,
+				);
+			}
 			this.sql.exec(
-				`UPDATE receipts SET sentSeq = MAX(sentSeq, ?), attempts = 0 WHERE namespace = ? AND conversationID = ?`,
+				`UPDATE receipts SET sentSeq = MAX(sentSeq, ?), attempts = 0 WHERE handle = ? AND namespace = ? AND conversationID = ?`,
 				row.seq,
+				row.handle,
 				row.namespace,
 				row.conversationID,
 			);
@@ -820,34 +870,107 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 			console.error(`inbox: a read receipt failed, retried by alarm`, err);
 			const attempts = row.attempts + 1;
 			this.sql.exec(
-				`UPDATE receipts SET attempts = ?, nextAttemptAt = ? WHERE namespace = ? AND conversationID = ?`,
+				`UPDATE receipts SET attempts = ?, nextAttemptAt = ? WHERE handle = ? AND namespace = ? AND conversationID = ?`,
 				attempts,
 				Date.now() + retryDelayMs(attempts),
+				row.handle,
 				row.namespace,
 				row.conversationID,
 			);
 		}
 	}
 
-	private block(other: Address): {blocking: boolean; version: number; timestamp: number} | undefined {
-		const rows = this.sql
-			.exec<{
-				blocking: number;
-				version: number;
-				timestamp: number;
-			}>(`SELECT blocking, version, timestamp FROM blocks WHERE blocked = ?`, other)
-			.toArray();
-		return rows[0]
-			? {blocking: rows[0].blocking === 1, version: Number(rows[0].version), timestamp: Number(rows[0].timestamp)}
-			: undefined;
-	}
-
-	/** remember that this conversation's object holds a copy of this inbox's block state */
-	private share(key: ConversationKey) {
+	/** The other member's read point, to the row of this user's `handle` (see `receiveReceipt`). */
+	private applyReceipt(handle: string, key: ConversationKey, seq: number) {
+		if (!this.settings().readReceipts) {
+			return;
+		}
+		const before = this.rawRow(handle, key);
+		if (!before) {
+			// the row is not made yet (this user's update still retried): folded in when it is
+			this.sql.exec(
+				`INSERT INTO early_receipts (handle, namespace, conversationID, seq) VALUES (?, ?, ?, ?)
+				ON CONFLICT (handle, namespace, conversationID) DO UPDATE SET seq = MAX(early_receipts.seq, excluded.seq)`,
+				handle,
+				key.namespace,
+				key.conversationID,
+				seq,
+			);
+			return;
+		}
+		if (seq <= Number(before.otherReadSeq)) {
+			return;
+		}
+		const shows = Math.min(seq, Number(before.lastSeq)) > Math.min(Number(before.otherReadSeq), Number(before.lastSeq));
 		this.sql.exec(
-			`INSERT OR IGNORE INTO shared (namespace, conversationID) VALUES (?, ?)`,
+			`UPDATE inbox SET otherReadSeq = ?${shows ? `, version = ${NEXT_VERSION}` : ''}
+			WHERE handle = ? AND namespace = ? AND conversationID = ?`,
+			seq,
+			handle,
 			key.namespace,
 			key.conversationID,
+		);
+		if (shows) {
+			this.publishRow(handle, key);
+		}
+	}
+
+	/** The current block version: the last change of the block list's (0 before any). */
+	private blockVersion(): number {
+		const rows = this.sql.exec<{value: string}>(`SELECT value FROM meta WHERE key = 'blockVersion'`).toArray();
+		return rows[0] ? Number(rows[0].value) : 0;
+	}
+
+	/** The block of `account` as `handle` (`ACCOUNT_BLOCK`: the whole account), if this user set one. */
+	private blockOf(account: Address, handle: string): {timestamp: number} | undefined {
+		const rows = this.sql
+			.exec<{
+				timestamp: number;
+			}>(`SELECT timestamp FROM blocks WHERE blocked = ? AND blockedHandle = ?`, account, handle)
+			.toArray();
+		return rows[0] ? {timestamp: Number(rows[0].timestamp)} : undefined;
+	}
+
+	/** Whether this user blocks the member: its whole account, or it as that member. */
+	private blocking(member: Member): boolean {
+		return (
+			this.sql
+				.exec(
+					`SELECT 1 FROM blocks WHERE blocked = ? AND blockedHandle IN (?, ?)`,
+					member.account,
+					ACCOUNT_BLOCK,
+					member.handle,
+				)
+				.toArray().length > 0
+		);
+	}
+
+	private insertBlock(account: Address, handle: string, now: number) {
+		this.sql.exec(
+			`INSERT OR IGNORE INTO blocks (blocked, blockedHandle, timestamp) VALUES (?, ?, ?)`,
+			account,
+			handle,
+			now,
+		);
+	}
+
+	/** Delete the block of `account` as `handle`, or (none) every block of the account. */
+	private deleteBlock(account: Address, handle?: string) {
+		if (handle === undefined) {
+			this.sql.exec(`DELETE FROM blocks WHERE blocked = ?`, account);
+		} else {
+			this.sql.exec(`DELETE FROM blocks WHERE blocked = ? AND blockedHandle = ?`, account, handle);
+		}
+	}
+
+	/** remember that this conversation's object holds a copy of this inbox's block state of its other member, `other` */
+	private share(key: ConversationKey, other: Member) {
+		this.sql.exec(
+			`INSERT OR IGNORE INTO shared (namespace, conversationID, otherAccount, otherHandle) VALUES (?, ?, ?, ?)`,
+			key.namespace,
+			key.conversationID,
+			other.account,
+			other.handle,
 		);
 	}
 
@@ -858,9 +981,10 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 	private upsert(update: InboxUpdate) {
 		this.sql.exec(
 			UPSERT,
+			update.handle,
 			update.namespace,
 			update.conversationID,
-			update.own ? InboxStatus.Accepted : InboxStatus.Unaccepted,
+			update.own || update.accepted ? InboxStatus.Accepted : InboxStatus.Unaccepted,
 			update.seq,
 			update.own ? update.seq : 0,
 			update.lastMessageAt,
@@ -870,45 +994,55 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 			.exec<{
 				seq: number;
 			}>(
-				`SELECT seq FROM early_receipts WHERE namespace = ? AND conversationID = ?`,
+				`SELECT seq FROM early_receipts WHERE handle = ? AND namespace = ? AND conversationID = ?`,
+				update.handle,
 				update.namespace,
 				update.conversationID,
 			)
 			.toArray()[0];
 		if (early) {
 			this.sql.exec(
-				`UPDATE inbox SET otherReadSeq = MAX(otherReadSeq, ?) WHERE namespace = ? AND conversationID = ?`,
+				`UPDATE inbox SET otherReadSeq = MAX(otherReadSeq, ?) WHERE handle = ? AND namespace = ? AND conversationID = ?`,
 				early.seq,
+				update.handle,
 				update.namespace,
 				update.conversationID,
 			);
 			this.sql.exec(
-				`DELETE FROM early_receipts WHERE namespace = ? AND conversationID = ?`,
+				`DELETE FROM early_receipts WHERE handle = ? AND namespace = ? AND conversationID = ?`,
+				update.handle,
 				update.namespace,
 				update.conversationID,
 			);
 		}
 	}
 
-	private rawRow(key: {namespace: string; conversationID: string}): InboxRow | undefined {
+	private rawRow(handle: string, key: {namespace: string; conversationID: string}): InboxRow | undefined {
 		return this.sql
 			.exec<InboxRow>(
-				`SELECT * FROM inbox WHERE namespace = ? AND conversationID = ?`,
+				`SELECT * FROM inbox WHERE handle = ? AND namespace = ? AND conversationID = ?`,
+				handle,
 				key.namespace,
 				key.conversationID,
 			)
 			.toArray()[0];
 	}
 
-	private row(key: {namespace: string; conversationID: string}): Conversation | undefined {
-		const rows = this.sql
+	private row(handle: string, key: {namespace: string; conversationID: string}): Conversation | undefined {
+		const row = this.rawRow(handle, key);
+		return row ? this.format(row) : undefined;
+	}
+
+	/** every row of the user in a conversation (two between two of its handles), by handle */
+	private rows(key: {namespace: string; conversationID: string}): Conversation[] {
+		return this.sql
 			.exec<InboxRow>(
-				`SELECT * FROM inbox WHERE namespace = ? AND conversationID = ?`,
+				`SELECT * FROM inbox WHERE namespace = ? AND conversationID = ? ORDER BY handle`,
 				key.namespace,
 				key.conversationID,
 			)
-			.toArray();
-		return rows[0] ? this.format(rows[0]) : undefined;
+			.toArray()
+			.map((row) => this.format(row));
 	}
 
 	private format(row: InboxRow): Conversation {
@@ -916,6 +1050,7 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 			domain: this.owner?.domain ?? this.loadOwner()?.domain ?? '',
 			namespace: row.namespace,
 			conversationID: row.conversationID,
+			handle: row.handle,
 			members: membersOfConversationID(row.conversationID) ?? [],
 			status: STATUS_OF[Number(row.status) as InboxStatus],
 			lastSeq: Number(row.lastSeq),
@@ -927,8 +1062,8 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		};
 	}
 
-	private publishRow(key: ConversationKey) {
-		const row = this.row(key);
+	private publishRow(handle: string, key: ConversationKey) {
+		const row = this.row(handle, key);
 		if (row) {
 			this.publish([{type: 'conversation', conversation: row}]);
 		}
@@ -953,10 +1088,14 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		}
 	}
 
-	private otherMember(conversationID: string): Address | undefined {
+	/** the other member of a conversation, for this user's member of `handle` (undefined when it is not one) */
+	private otherMember(conversationID: string, handle: string): Member | undefined {
 		const members = membersOfConversationID(conversationID);
-		const user = this.owner?.user.toLowerCase();
-		return members?.find((member) => member.toLowerCase() !== user);
+		const me = {account: (this.owner?.user.toLowerCase() ?? '') as Address, handle};
+		if (!members || !members.some((member) => sameMember(member, me))) {
+			return undefined;
+		}
+		return members.find((member) => !sameMember(member, me));
 	}
 
 	/** the (domain, user) this object is, from the first call that named it (the alarm has no argument) */

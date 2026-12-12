@@ -28,8 +28,15 @@
 //   the recipient's Inbox at every update: one that answers `blocked` makes
 //   this object hide the message from it and record the block, which closes the
 //   window between a block and its propagation.
+// - Members are (account, handle) pairs (ADR-0008). A member's block state of
+//   the other member is its account's: whether that account blocks the other
+//   member's account or that member, which its Inbox object computes; this
+//   object keeps one boolean per blocking account, as its other member is
+//   fixed. Between two handles of one account there is no block (an account
+//   never blocks itself), and both inbox updates go to that account's one
+//   Inbox object, the outbox keyed by (account, handle).
 import {DurableObject} from 'cloudflare:workers';
-import type {Address, Message, MessageToSend} from '@missiv/common';
+import type {Address, Member, Message, MessageToSend} from '@missiv/common';
 import type {AppendResult, ConversationKey, InboxUpdate} from '@missiv/server';
 import type {CloudflareWorkerEnv} from '../env.js';
 import {conversationKeyOf, inboxObject, retryDelayMs} from './names.js';
@@ -39,6 +46,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	seq INTEGER PRIMARY KEY,
 	messageID TEXT NOT NULL UNIQUE,
 	sender TEXT NOT NULL,
+	senderHandle TEXT NOT NULL,
 	senderKeyRef TEXT NOT NULL,
 	scheme TEXT NOT NULL,
 	keyID TEXT,
@@ -54,11 +62,13 @@ CREATE TABLE IF NOT EXISTS blocks (
 );
 CREATE TABLE IF NOT EXISTS outbox (
 	user TEXT NOT NULL,
+	handle TEXT NOT NULL,
 	seq INTEGER NOT NULL,
 	own INTEGER NOT NULL,
+	accepted INTEGER NOT NULL,
 	attempts INTEGER NOT NULL,
 	nextAttemptAt INTEGER NOT NULL,
-	PRIMARY KEY (user, seq)
+	PRIMARY KEY (user, handle, seq)
 );
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
@@ -69,6 +79,7 @@ type MessageRow = {
 	seq: number;
 	messageID: string;
 	sender: Address;
+	senderHandle: string;
 	senderKeyRef: `0x${string}`;
 	scheme: 'clear' | 'pairwise-v1';
 	keyID: string | null;
@@ -78,7 +89,16 @@ type MessageRow = {
 	hiddenFrom: Address | null;
 };
 
-type OutboxRow = {user: Address; seq: number; own: number; attempts: number; nextAttemptAt: number};
+/** An inbox update to deliver: the row of member (user, handle). `accepted`: the recipient's row of a message between two handles of one account. */
+type OutboxRow = {
+	user: Address;
+	handle: string;
+	seq: number;
+	own: number;
+	accepted: number;
+	attempts: number;
+	nextAttemptAt: number;
+};
 
 /** What the object answers an append with: an `AppendResult` but what the Worker adds (the push recipients). */
 export type ConversationAppendResult =
@@ -110,7 +130,7 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 	async append(
 		key: ConversationKey,
 		message: MessageToSend,
-		members: {sender: Address; recipient: Address},
+		members: {sender: Member; recipient: Member},
 		now: number,
 	): Promise<ConversationAppendResult> {
 		this.remember(key);
@@ -125,33 +145,49 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 		if (again) {
 			return again;
 		}
-		const hidden = this.blocks(members.recipient);
+		const {sender, recipient} = members;
+		const ownAccount = sender.account === recipient.account;
+		const hidden = !ownAccount && this.blocks(recipient.account);
 		const seq = Number(this.sql.exec<{seq: number}>(`SELECT COALESCE(MAX(seq), 0) AS seq FROM messages`).one().seq) + 1;
 		this.sql.exec(
-			`INSERT INTO messages (seq, messageID, sender, senderKeyRef, scheme, keyID, content, signature, serverTimestamp, hiddenFrom)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO messages (seq, messageID, sender, senderHandle, senderKeyRef, scheme, keyID, content, signature,
+				serverTimestamp, hiddenFrom)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			seq,
 			message.messageID,
-			members.sender,
+			sender.account,
+			sender.handle,
 			message.senderKeyRef,
 			message.scheme,
 			message.keyID,
 			message.content,
 			message.signature,
 			now,
-			hidden ? members.recipient : null,
+			hidden ? recipient.account : null,
 		);
 		const retryAt = Date.now() + FIRST_RETRY_MS;
-		const rows: OutboxRow[] = [{user: members.sender, seq, own: 1, attempts: 0, nextAttemptAt: retryAt}];
+		const rows: OutboxRow[] = [
+			{user: sender.account, handle: sender.handle, seq, own: 1, accepted: 0, attempts: 0, nextAttemptAt: retryAt},
+		];
 		if (!hidden) {
-			rows.push({user: members.recipient, seq, own: 0, attempts: 0, nextAttemptAt: retryAt});
+			rows.push({
+				user: recipient.account,
+				handle: recipient.handle,
+				seq,
+				own: 0,
+				accepted: ownAccount ? 1 : 0,
+				attempts: 0,
+				nextAttemptAt: retryAt,
+			});
 		}
 		for (const row of rows) {
 			this.sql.exec(
-				`INSERT OR IGNORE INTO outbox (user, seq, own, attempts, nextAttemptAt) VALUES (?, ?, ?, ?, ?)`,
+				`INSERT OR IGNORE INTO outbox (user, handle, seq, own, accepted, attempts, nextAttemptAt) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				row.user,
+				row.handle,
 				row.seq,
 				row.own,
+				row.accepted,
 				row.attempts,
 				row.nextAttemptAt,
 			);
@@ -162,8 +198,8 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 		const stored = this.message(seq)!;
 		const answers = await Promise.all(rows.map((row) => this.deliverInOrder(key, row)));
 		await this.schedule();
-		const refused = answers.some((answer, i) => answer === 'blocked' && rows[i].user === members.recipient);
-		const hiddenFrom = hidden || refused ? members.recipient : undefined;
+		const refused = answers.some((answer, i) => answer === 'blocked' && rows[i].own === 0);
+		const hiddenFrom = hidden || refused ? recipient.account : undefined;
 		return {status: 'appended', message: stored, ...(hiddenFrom ? {hiddenFrom} : {})};
 	}
 
@@ -208,13 +244,14 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 			if (!key) {
 				return;
 			}
-			const due = this.sql.exec<OutboxRow>(`SELECT * FROM outbox ORDER BY user, seq`).toArray();
-			const byUser = new Map<string, OutboxRow[]>();
+			const due = this.sql.exec<OutboxRow>(`SELECT * FROM outbox ORDER BY user, handle, seq`).toArray();
+			const byMember = new Map<string, OutboxRow[]>();
 			for (const row of due) {
-				byUser.set(row.user, [...(byUser.get(row.user) ?? []), row]);
+				const member = JSON.stringify([row.user, row.handle]);
+				byMember.set(member, [...(byMember.get(member) ?? []), row]);
 			}
 			await Promise.all(
-				[...byUser.values()].map(async (rows) => {
+				[...byMember.values()].map(async (rows) => {
 					for (const row of rows) {
 						if ((await this.deliver(key, row)) === 'failed') {
 							break;
@@ -239,7 +276,12 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 	 */
 	private async deliverInOrder(key: ConversationKey, row: OutboxRow): Promise<'delivered' | 'blocked' | 'failed'> {
 		const older = this.sql
-			.exec<OutboxRow>(`SELECT * FROM outbox WHERE user = ? AND seq < ? ORDER BY seq`, row.user, row.seq)
+			.exec<OutboxRow>(
+				`SELECT * FROM outbox WHERE user = ? AND handle = ? AND seq < ? ORDER BY seq`,
+				row.user,
+				row.handle,
+				row.seq,
+			)
 			.toArray();
 		for (const pending of older) {
 			if ((await this.deliver(key, pending)) === 'failed') {
@@ -252,16 +294,20 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 	/** One update to its member's Inbox: acknowledged (removed from the outbox), refused for a block, or failed (retried later). */
 	private async deliver(key: ConversationKey, row: OutboxRow): Promise<'delivered' | 'blocked' | 'failed'> {
 		const stored = this.message(row.seq);
+		const done = () =>
+			this.sql.exec(`DELETE FROM outbox WHERE user = ? AND handle = ? AND seq = ?`, row.user, row.handle, row.seq);
 		if (!stored) {
-			this.sql.exec(`DELETE FROM outbox WHERE user = ? AND seq = ?`, row.user, row.seq);
+			done();
 			return 'delivered';
 		}
 		const update: InboxUpdate = {
 			...conversationKeyOf(key),
 			user: row.user,
+			handle: row.handle,
 			seq: row.seq,
 			lastMessageAt: stored.serverTimestamp,
 			own: row.own === 1,
+			...(row.accepted === 1 ? {accepted: true} : {}),
 		};
 		try {
 			const answer = (await this.inboxOf(key.domain, row.user).apply(
@@ -269,7 +315,7 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 				update,
 				stored,
 			)) as InboxApplyAnswer;
-			this.sql.exec(`DELETE FROM outbox WHERE user = ? AND seq = ?`, row.user, row.seq);
+			done();
 			if (answer.blocked) {
 				// the recipient blocks the sender: hide it from them, and remember the block
 				this.recordBlock(row.user, true, answer.version);
@@ -286,10 +332,11 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 			console.error(`conversation: an inbox update failed, retried by alarm`, err);
 			const attempts = row.attempts + 1;
 			this.sql.exec(
-				`UPDATE outbox SET attempts = ?, nextAttemptAt = ? WHERE user = ? AND seq = ?`,
+				`UPDATE outbox SET attempts = ?, nextAttemptAt = ? WHERE user = ? AND handle = ? AND seq = ?`,
 				attempts,
 				Date.now() + retryDelayMs(attempts),
 				row.user,
+				row.handle,
 				row.seq,
 			);
 			return 'failed';
@@ -306,28 +353,36 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 		}
 	}
 
-	/** Before the first append: both members' block states, read from their Inbox objects (ADR-0006 "Sending"). */
-	private async readBlocks(key: ConversationKey, members: {sender: Address; recipient: Address}): Promise<void> {
+	/**
+	 * Before the first append: both members' block states, read from their
+	 * Inbox objects (ADR-0006 "Sending"); none between two handles of one
+	 * account, which never blocks itself (its Inbox object still learns it holds
+	 * this conversation, through its updates).
+	 */
+	private async readBlocks(key: ConversationKey, members: {sender: Member; recipient: Member}): Promise<void> {
 		if (this.meta('blocksRead')) {
 			return;
 		}
 		if (!this.readingBlocks) {
 			this.readingBlocks = (async () => {
 				const conversation = conversationKeyOf(key);
-				const [ofSender, ofRecipient] = await Promise.all([
-					this.inboxOf(key.domain, members.sender).blockState(
-						{domain: key.domain, user: members.sender},
-						conversation,
-						members.recipient,
-					),
-					this.inboxOf(key.domain, members.recipient).blockState(
-						{domain: key.domain, user: members.recipient},
-						conversation,
-						members.sender,
-					),
-				]);
-				this.recordBlock(members.sender, ofSender.blocking, ofSender.version);
-				this.recordBlock(members.recipient, ofRecipient.blocking, ofRecipient.version);
+				const {sender, recipient} = members;
+				if (sender.account !== recipient.account) {
+					const [ofSender, ofRecipient] = await Promise.all([
+						this.inboxOf(key.domain, sender.account).blockState(
+							{domain: key.domain, user: sender.account},
+							conversation,
+							recipient,
+						),
+						this.inboxOf(key.domain, recipient.account).blockState(
+							{domain: key.domain, user: recipient.account},
+							conversation,
+							sender,
+						),
+					]);
+					this.recordBlock(sender.account, ofSender.blocking, ofSender.version);
+					this.recordBlock(recipient.account, ofRecipient.blocking, ofRecipient.version);
+				}
 				this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('blocksRead', '1')`);
 			})().finally(() => {
 				this.readingBlocks = undefined;
@@ -377,6 +432,7 @@ export class ServerObjectConversation extends DurableObject<CloudflareWorkerEnv>
 			conversationID: key.conversationID,
 			messageID: row.messageID,
 			sender: row.sender,
+			senderHandle: row.senderHandle,
 			senderKeyRef: row.senderKeyRef,
 			scheme: row.scheme,
 			keyID: row.keyID,

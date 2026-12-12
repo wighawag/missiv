@@ -29,7 +29,9 @@ import {
 	MessageSchema,
 	newULID,
 	pairwiseKeyID,
+	sameMember,
 	signMessage,
+	toMember,
 	verifyMessage,
 	type ActionGetKeySet,
 	type Address,
@@ -43,6 +45,7 @@ import {
 	type ResponseGetKeySet,
 	type String0x
 } from '@missiv/common';
+import { checkSenderHandle, type HandleResolver, type HandleStatus } from './handles.js';
 
 /**
  * The keys of the account using the client: its key set in the app, private
@@ -306,15 +309,18 @@ export type MessageDestination = { domain: string; namespace: string };
 
 /**
  * A `pairwise-v1` message from `sender` to `recipient`, encrypted and signed:
- * one ciphertext both members read. `recipient.keySet` must be a verified key
- * set (`verifyDomainUser`); `keyID` names it and the sender's. `messageID` is a
+ * one ciphertext both members read. Each is a member (ADR-0008): an account
+ * and, optionally, the app's `handle` inside it ('' for none); two handles of
+ * one account are two members (its key set agreed with itself), the same
+ * member twice is refused. `recipient.keySet` must be a verified key set
+ * (`verifyDomainUser`); `keyID` names it and the sender's. `messageID` is a
  * fresh ULID unless given (a retry of the same message reuses its messageID
  * and signature).
  */
 export async function composeMessage(params: {
 	destination: MessageDestination;
-	sender: { address: Address } & AccountKeys;
-	recipient: { address: Address; keySet: PublicKeySet };
+	sender: { address: Address; handle?: string } & AccountKeys;
+	recipient: { address: Address; handle?: string; keySet: PublicKeySet };
 	text: string;
 	messageID?: string;
 }): Promise<MessageToSend> {
@@ -344,8 +350,8 @@ export async function composeMessage(params: {
  */
 export async function composeIntroduction(params: {
 	destination: MessageDestination;
-	sender: { address: Address } & AccountKeys;
-	recipient: { address: Address };
+	sender: { address: Address; handle?: string } & AccountKeys;
+	recipient: { address: Address; handle?: string };
 	text: string;
 	messageID?: string;
 }): Promise<MessageToSend> {
@@ -364,21 +370,27 @@ export async function composeIntroduction(params: {
 
 function messageHeaderFields(params: {
 	destination: MessageDestination;
-	sender: { address: Address };
-	recipient: { address: Address };
+	sender: { address: Address; handle?: string };
+	recipient: { address: Address; handle?: string };
 	messageID?: string;
 }) {
-	const sender = params.sender.address.toLowerCase() as Address;
-	const recipient = params.recipient.address.toLowerCase() as Address;
-	if (sender === recipient) {
-		throw new Error('a 1:1 message goes to another account');
+	const sender = toMember({ account: params.sender.address, handle: params.sender.handle });
+	const recipient = toMember({
+		account: params.recipient.address,
+		handle: params.recipient.handle
+	});
+	if (sameMember(sender, recipient)) {
+		throw new Error(
+			'a 1:1 message goes to another member (another account, or another handle of this one)'
+		);
 	}
 	return {
 		domain: params.destination.domain,
 		namespace: params.destination.namespace,
 		conversationID: conversationIDOf([sender, recipient]),
 		messageID: params.messageID ?? newULID(),
-		sender
+		sender: sender.account,
+		senderHandle: sender.handle
 	};
 }
 
@@ -435,6 +447,14 @@ export type OpenedMessage = Omit<Message, 'content'> &
 				 * the revocation (its time is the signer's). Never show it as verified.
 				 */
 				senderKeyRevoked?: { authorizedAtBlock?: number };
+				/**
+				 * for a message whose `senderHandle` is set (ADR-0008): whether its sender's
+				 * account held that handle when the server stored it, by the app's handle
+				 * resolver (`HandleStatus`; `unchecked` without one). missiv never proves a
+				 * handle: show a `not-held` one as a false claim (another account's handle,
+				 * or one claimed after it passed to another account)
+				 */
+				senderHandleStatus?: HandleStatus;
 		  }
 		| { content?: undefined; error: { code: MessageErrorCode; message: string } }
 	);
@@ -463,12 +483,30 @@ const openedCache = new Map<string, OpenedMessage>();
  * account has since stopped accepting is shown with `senderKeyRevoked` (proven
  * on chain at `verifiedAtBlock` when the chain can say), never as unverified
  * and never as verified.
+ *
+ * A message with a sender handle (ADR-0008) is checked against the app's
+ * `handles` resolver: shown with `senderHandleStatus` (a resolver that throws
+ * is no verdict: thrown, as an unreachable server is).
  */
 export async function openMessage(
 	message: Message,
 	reader: { address: Address; domain: string } & AccountKeys,
 	keySets: KeySetSource,
-	identity?: IdentityOptions
+	identity?: IdentityOptions,
+	handles?: HandleResolver
+): Promise<OpenedMessage> {
+	const opened = await openSignedMessage(message, reader, keySets, identity);
+	if (opened.error || !message.senderHandle) {
+		return opened;
+	}
+	return { ...opened, senderHandleStatus: await checkSenderHandle(message, handles) };
+}
+
+async function openSignedMessage(
+	message: Message,
+	reader: { address: Address; domain: string } & AccountKeys,
+	keySets: KeySetSource,
+	identity: IdentityOptions | undefined
 ): Promise<OpenedMessage> {
 	const readerKeys = reader.keySet;
 	// everything the verdict depends on: every signed field, and whose keys read it
@@ -478,6 +516,7 @@ export async function openMessage(
 		message.conversationID,
 		message.messageID,
 		message.sender,
+		message.senderHandle,
 		message.senderKeyRef,
 		message.scheme,
 		message.keyID,
@@ -512,10 +551,14 @@ export async function openMessage(
 			return unverified();
 		}
 		const valid = parsed.data;
-		// a 1:1 conversationID (two addresses, in getConversationID's order) names its sender
-		const pair = /^0x[0-9a-f]{40}0x[0-9a-f]{40}$/.test(valid.conversationID);
+		// a 1:1 conversationID names its two members (ADR-0008): the sender, as its handle, is one
 		const members = membersOfConversationID(valid.conversationID);
-		if (pair && !members?.includes(valid.sender)) {
+		if (
+			!members ||
+			!members.some((member) =>
+				sameMember(member, { account: valid.sender, handle: valid.senderHandle })
+			)
+		) {
 			return unverified();
 		}
 		const senderKeySet = await fetchKeySet(keySets, valid.domain, valid.senderKeyRef);
@@ -552,7 +595,7 @@ export async function openMessage(
 			// a clear message is shown only to a member of its conversation: one the
 			// server moved in from a conversation the reader is not in is refused, as
 			// 0.5's recipient check did (an encrypted one is undecryptable there anyway)
-			if (pair && !members?.includes(reader.address.toLowerCase() as Address)) {
+			if (!members.some((member) => member.account === reader.address.toLowerCase())) {
 				return unverified();
 			}
 			return shown(valid.content);

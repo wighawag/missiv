@@ -7,7 +7,9 @@ const notification: NewMessageNotification = {
 	conversationID: '0xconv',
 	messageID: '01JABCDEF',
 	sender: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+	senderHandle: 'e1',
 	recipient: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+	recipientHandle: 'e2',
 	appOrigin: 'https://test.com',
 };
 
@@ -42,9 +44,9 @@ describe('the message of a push', () => {
 			notification: {
 				title: 'New message',
 				body: 'From 0xaaaa...aaaa',
-				// {"missiv":{"type":"message","namespace":"","conversationID":"0xconv","recipient":"0xbbbb...bbbb"}}
+				// {"missiv":{"type":"message","namespace":"","conversationID":"0xconv","recipient":"0xbbbb...bbbb","recipientHandle":"e2"}}
 				navigate:
-					'https://test.com/#push-handoff=eyJtaXNzaXYiOnsidHlwZSI6Im1lc3NhZ2UiLCJuYW1lc3BhY2UiOiIiLCJjb252ZXJzYXRpb25JRCI6IjB4Y29udiIsInJlY2lwaWVudCI6IjB4YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiJ9fQ',
+					'https://test.com/#push-handoff=eyJtaXNzaXYiOnsidHlwZSI6Im1lc3NhZ2UiLCJuYW1lc3BhY2UiOiIiLCJjb252ZXJzYXRpb25JRCI6IjB4Y29udiIsInJlY2lwaWVudCI6IjB4YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiIsInJlY2lwaWVudEhhbmRsZSI6ImUyIn19',
 				tag: 'missiv:0xconv',
 				data: {
 					missiv: {
@@ -54,7 +56,9 @@ describe('the message of a push', () => {
 						conversationID: '0xconv',
 						messageID: '01JABCDEF',
 						sender: notification.sender,
+						senderHandle: 'e1',
 						recipient: notification.recipient,
+						recipientHandle: 'e2',
 					},
 				},
 			},
@@ -75,6 +79,8 @@ describe('the message of a push', () => {
 		namespace: 'n'.repeat(64),
 		conversationID: 'c'.repeat(256),
 		messageID: '01JABCDEFGHJKMNPQRSTVWXYZ0',
+		senderHandle: 'h'.repeat(64),
+		recipientHandle: 'h'.repeat(64),
 		appOrigin: 'o'.repeat(300),
 	};
 

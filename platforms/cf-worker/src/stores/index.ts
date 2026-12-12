@@ -4,10 +4,10 @@
 // ConversationStore; an Inbox Durable Object per (domain, user) as the Inbox
 // and its live side. Every method here is one call to one object (the append
 // adds the recipient's cached directory read for the push).
-import type {Address, Message} from '@missiv/common';
+import type {Address, Member, Message} from '@missiv/common';
 import {
 	cachedKeyDirectory,
-	MissivError,
+	parseConversationCursor as parseCursor,
 	SQLKeyDirectory,
 	type AppendResult,
 	type KeyDirectoryCache,
@@ -32,17 +32,9 @@ export {conversationObject, conversationObjectName, inboxObject, inboxObjectName
  */
 export const KEY_CACHE_TTL_MS = 5_000;
 
-/** The position a conversation-list cursor (`<lastMessageAt>:<conversationID>`) names; 400 for a malformed one. */
-export function parseConversationCursor(cursor: string | undefined): [number, string] | undefined {
-	if (cursor === undefined) {
-		return undefined;
-	}
-	const separator = cursor.indexOf(':');
-	const time = Number(cursor.slice(0, separator));
-	if (separator < 0 || !Number.isInteger(time)) {
-		throw new MissivError('invalid_request', 'malformed cursor');
-	}
-	return [time, cursor.slice(separator + 1)];
+/** The position a conversation-list cursor (`<lastMessageAt>:<conversationID>:<handle>`) names; 400 for a malformed one. */
+export function parseConversationCursor(cursor: string | undefined): [number, string, string] | undefined {
+	return cursor === undefined ? undefined : parseCursor(cursor);
 }
 
 export function createCloudflareStores(env: CloudflareWorkerEnv, cache: KeyDirectoryCache): Stores {
@@ -51,9 +43,9 @@ export function createCloudflareStores(env: CloudflareWorkerEnv, cache: KeyDirec
 	const owner = (domain: string, user: Address) => ({domain, user});
 
 	/** the recipient to push to: their app origin, from their current key set, when they are registered */
-	async function pushTo(domain: string, recipient: Address): Promise<PushRecipient[]> {
-		const {domainUser} = await keys.getDomainUser(domain, recipient);
-		return domainUser ? [{address: recipient, appOrigin: domainUser.appOrigin}] : [];
+	async function pushTo(domain: string, recipient: Member): Promise<PushRecipient[]> {
+		const {domainUser} = await keys.getDomainUser(domain, recipient.account);
+		return domainUser ? [{address: recipient.account, handle: recipient.handle, appOrigin: domainUser.appOrigin}] : [];
 	}
 
 	return {
@@ -72,7 +64,11 @@ export function createCloudflareStores(env: CloudflareWorkerEnv, cache: KeyDirec
 				}
 				return {
 					...result,
-					pushTo: result.hiddenFrom ? [] : await pushTo(message.domain, members.recipient),
+					// never to the sender's own account (two of its handles), nor to one who blocked them
+					pushTo:
+						result.hiddenFrom || members.sender.account === members.recipient.account
+							? []
+							: await pushTo(message.domain, members.recipient),
 					// the Conversation object updated both inboxes, and retries what failed
 					pendingInboxUpdates: [],
 				};
@@ -89,30 +85,48 @@ export function createCloudflareStores(env: CloudflareWorkerEnv, cache: KeyDirec
 			async update(update) {
 				await inbox(update.domain, update.user).update(owner(update.domain, update.user), update);
 			},
-			async getConversation(user, key) {
-				return inbox(key.domain, user).getConversation(owner(key.domain, user), conversationKeyOf(key));
+			async getConversations(user, key) {
+				return inbox(key.domain, user).getConversations(owner(key.domain, user), conversationKeyOf(key));
 			},
 			async listConversations(user, scope, page) {
 				return inbox(scope.domain, user).listConversations(
 					owner(scope.domain, user),
 					{domain: scope.domain, namespace: scope.namespace},
-					{status: page.status, before: parseConversationCursor(page.before), limit: page.limit},
+					{status: page.status, handle: page.handle, before: parseConversationCursor(page.before), limit: page.limit},
 				);
 			},
-			async accept(user, key) {
-				await inbox(key.domain, user).accept(owner(key.domain, user), conversationKeyOf(key));
+			async accept(member, key) {
+				await inbox(key.domain, member.account).accept(
+					owner(key.domain, member.account),
+					conversationKeyOf(key),
+					member.handle,
+				);
 			},
-			async reject(user, key, other, now) {
-				await inbox(key.domain, user).reject(owner(key.domain, user), conversationKeyOf(key), other, now);
+			async reject(member, key, other, now) {
+				await inbox(key.domain, member.account).reject(
+					owner(key.domain, member.account),
+					conversationKeyOf(key),
+					member.handle,
+					{account: other.account, handle: other.handle},
+					now,
+				);
 			},
-			async unblock(user, domain, blocked) {
-				await inbox(domain, user).unblock(owner(domain, user), blocked);
+			async block(user, domain, target, now) {
+				await inbox(domain, user).block(owner(domain, user), {account: target.account, handle: target.handle}, now);
+			},
+			async unblock(user, domain, target) {
+				await inbox(domain, user).unblock(owner(domain, user), {account: target.account, handle: target.handle});
 			},
 			async changes(user, domain, page) {
 				return inbox(domain, user).changes(owner(domain, user), page);
 			},
-			async markRead(user, key, seq) {
-				await inbox(key.domain, user).markRead(owner(key.domain, user), conversationKeyOf(key), seq);
+			async markRead(member, key, seq) {
+				await inbox(key.domain, member.account).markRead(
+					owner(key.domain, member.account),
+					conversationKeyOf(key),
+					member.handle,
+					seq,
+				);
 			},
 			async getSettings(user, domain) {
 				return inbox(domain, user).getSettings(owner(domain, user));

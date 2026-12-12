@@ -18,6 +18,9 @@ const MessageType = z.literal('message');
  * `data.missiv` of a new direct message's push. `recipient` is the account it is
  * for: a device can be registered for several accounts, so the app checks it
  * against the account it is connected as before opening the conversation.
+ * `senderHandle` and `recipientHandle` name which of the two accounts' handles
+ * (ADR-0008; '' for none, and in a push older than them) the message is from
+ * and for, so the app opens that handle's thread.
  */
 export const MissivPushDataSchema = z.object({
 	type: MessageType,
@@ -26,7 +29,9 @@ export const MissivPushDataSchema = z.object({
 	conversationID: z.string(),
 	messageID: z.string(),
 	sender: z.string(),
+	senderHandle: z.string().default(''),
 	recipient: z.string(),
+	recipientHandle: z.string().default(''),
 });
 export type MissivPushData = z.infer<typeof MissivPushDataSchema>;
 
@@ -34,13 +39,15 @@ export type MissivPushData = z.infer<typeof MissivPushDataSchema>;
  * The hand-off of a new direct message's push, under the key `missiv`: only what
  * routes (the URL ends up in the browser's history and in links a user shares, so
  * it carries references, never content; the app fetches the rest by id), and the
- * `recipient`, the account it is for, to check against the connected one.
+ * `recipient`, the account it is for, to check against the connected one, with
+ * the `recipientHandle` whose thread it opens ('' for none).
  */
 export const MissivPushHandoffSchema = z.object({
 	type: MessageType,
 	namespace: z.string(),
 	conversationID: z.string(),
 	recipient: z.string(),
+	recipientHandle: z.string().default(''),
 });
 export type MissivPushHandoff = z.infer<typeof MissivPushHandoffSchema>;
 

@@ -15,6 +15,7 @@ import {
 	type ResponseInboxChanges,
 	membersOfConversationID,
 	parseInboxConversationKey,
+	sameMember,
 	type InboxServerFrame,
 	type InboxSync,
 	type Message,
@@ -31,7 +32,7 @@ import type {ConversationStore, Inbox, LiveConnection, LiveInboxHost, LiveInboxR
 /** What answering a `sync` needs of the stores: a conversation's messages, and the account's inbox rows. */
 export type SyncStores = {
 	conversations: Pick<ConversationStore, 'listMessages'>;
-	inbox: Pick<Inbox, 'getConversation' | 'update'>;
+	inbox: Pick<Inbox, 'getConversations' | 'update'>;
 };
 
 /** The first frame of every accepted socket: the optional client frames this server accepts (`@missiv/common`'s inbox.ts). */
@@ -54,11 +55,12 @@ function offeredToken(header: string | undefined): string | undefined {
 /**
  * Answer a `sync`, conversation by conversation: every message after the
  * client's seq that the account can see, in seq order and page by page (so a
- * long absence costs memory of one page), then the account's inbox row; a
- * conversation it is not a member of (or a malformed key) is skipped, as it
- * would be refused over HTTP. Then `ready`.
+ * long absence costs memory of one page), then the account's inbox rows (two
+ * in a conversation between two of its handles, ADR-0008); a conversation it
+ * is not a member of (or a malformed key) is skipped, as it would be refused
+ * over HTTP. Then `ready`.
  *
- * A sync also heals the row: when the newest message it sent is above the
+ * A sync also heals each row: when the newest message it sent is above the
  * row's `lastSeq` (or there is no row), the inbox update that message should
  * have made is applied first (`Inbox.update`, idempotent and monotonic), so a
  * row whose update is still being retried (Cloudflare's Inbox objects, updated
@@ -75,7 +77,7 @@ export async function answerSync(
 	for (const [key, since] of Object.entries(sync.since)) {
 		const parsed = parseInboxConversationKey(key);
 		const members = parsed && membersOfConversationID(parsed.conversationID);
-		if (!parsed || !members || !members.includes(claims.account)) {
+		if (!parsed || !members || !members.some((member) => member.account === claims.account)) {
 			continue;
 		}
 		const conversation = {domain: claims.domain, ...parsed};
@@ -98,18 +100,34 @@ export async function answerSync(
 				break;
 			}
 		}
-		let row = await stores.inbox.getConversation(claims.account, conversation);
-		if (newest && (!row || newest.seq > row.lastSeq)) {
-			await stores.inbox.update({
-				...conversation,
-				user: claims.account,
-				seq: newest.seq,
-				lastMessageAt: newest.serverTimestamp,
-				own: newest.sender === claims.account,
-			});
-			row = await stores.inbox.getConversation(claims.account, conversation);
+		let rows = await stores.inbox.getConversations(claims.account, conversation);
+		if (newest) {
+			let healed = false;
+			for (const member of members) {
+				if (member.account !== claims.account) {
+					continue;
+				}
+				const row = rows.find((candidate) => candidate.handle === member.handle);
+				if (row && newest.seq <= row.lastSeq) {
+					continue;
+				}
+				const other = members.find((candidate) => !sameMember(candidate, member))!;
+				await stores.inbox.update({
+					...conversation,
+					user: claims.account,
+					handle: member.handle,
+					seq: newest.seq,
+					lastMessageAt: newest.serverTimestamp,
+					own: newest.sender === claims.account && newest.senderHandle === member.handle,
+					accepted: other.account === claims.account,
+				});
+				healed = true;
+			}
+			if (healed) {
+				rows = await stores.inbox.getConversations(claims.account, conversation);
+			}
 		}
-		if (row) {
+		for (const row of rows) {
 			send({type: 'conversation', conversation: row});
 		}
 	}

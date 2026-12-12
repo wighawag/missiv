@@ -10,11 +10,13 @@ import {
 	conversationIDOf,
 	inboxConversationKey,
 	newULID,
+	toMember,
 	INBOX_CLOSE_SESSION_EXPIRED,
 	HEARTBEAT_PING,
 	HEARTBEAT_PONG,
 	type Address,
 	type InboxServerFrame,
+	type Member,
 	type MessageToSend,
 } from '@missiv/common';
 import {migrate, signSessionToken} from '@missiv/server';
@@ -42,15 +44,25 @@ function address(): Address {
 	return `0x${counter.toString(16).padStart(8, '0')}${'cd'.repeat(16)}` as Address;
 }
 
-function scope(a: Address, b: Address, namespace = 'ns') {
+/** A member (ADR-0008): an account alone is the member with no handle. */
+type Who = Address | Member;
+const m = (who: Who): Member => toMember(who);
+
+function scope(a: Who, b: Who, namespace = 'ns') {
 	return {domain: DOMAIN, namespace, conversationID: conversationIDOf([a, b])};
 }
 
-function messageOf(from: Address, to: Address, namespace = 'ns', content = 'hello'): MessageToSend {
+/** The account's only row of a conversation. */
+async function rowOf(stores: ReturnType<typeof createCloudflareStores>, user: Address, key: ReturnType<typeof scope>) {
+	return (await stores.inbox.getConversations(user, key))[0];
+}
+
+function messageOf(from: Who, to: Who, namespace = 'ns', content = 'hello'): MessageToSend {
 	return {
 		...scope(from, to, namespace),
 		messageID: newULID(),
-		sender: from,
+		sender: m(from).account,
+		senderHandle: m(from).handle,
 		senderKeyRef: KEY_REF,
 		scheme: 'clear',
 		keyID: null,
@@ -62,9 +74,9 @@ function messageOf(from: Address, to: Address, namespace = 'ns', content = 'hell
 function setup() {
 	const stores = createCloudflareStores(cfEnv, new Map());
 	let now = Date.now();
-	async function send(from: Address, to: Address, namespace = 'ns', content = 'hello') {
+	async function send(from: Who, to: Who, namespace = 'ns', content = 'hello') {
 		const message = messageOf(from, to, namespace, content);
-		const result = await stores.conversations.append(message, {sender: from, recipient: to}, ++now);
+		const result = await stores.conversations.append(message, {sender: m(from), recipient: m(to)}, ++now);
 		if (result.status !== 'appended') {
 			throw new Error(`not appended: ${result.status}`);
 		}
@@ -177,7 +189,7 @@ describe('inbox updates', () => {
 		// a repeated and a reordered update change nothing
 		await send(a, b);
 		expect(await rows(b)).toEqual([[2, 0, 'unaccepted']]);
-		const update = {...key, user: b, own: false};
+		const update = {...key, user: b, handle: '', own: false};
 		await stores.inbox.update({...update, seq: 1, lastMessageAt: 1});
 		await stores.inbox.update({...update, seq: 2, lastMessageAt: 1});
 		const [row] = (await stores.inbox.listConversations(b, {domain: DOMAIN, namespace: 'ns'}, {limit: 10}))
@@ -244,7 +256,7 @@ describe('blocks', () => {
 		const [a, b] = [address(), address()];
 		await send(a, b, 'one');
 		await send(a, b, 'two');
-		await stores.inbox.reject(b, scope(a, b, 'one'), a, Date.now());
+		await stores.inbox.reject(m(b), scope(a, b, 'one'), m(a), Date.now());
 
 		for (const namespace of ['one', 'two', 'three']) {
 			const after = await send(a, b, namespace, `after the block in ${namespace}`);
@@ -260,7 +272,7 @@ describe('blocks', () => {
 		expect(await rows(b, 'three')).toEqual([]);
 
 		// unblock lifts it everywhere, the conversation started during the block included
-		await stores.inbox.unblock(b, DOMAIN, a);
+		await stores.inbox.unblock(b, DOMAIN, {account: a});
 		for (const namespace of ['one', 'two', 'three']) {
 			expect((await send(a, b, namespace)).hiddenFrom).toBeUndefined();
 		}
@@ -292,7 +304,7 @@ describe('blocks', () => {
 					: stub;
 			};
 		});
-		await stores.inbox.reject(b, scope(a, b, 'one'), a, Date.now());
+		await stores.inbox.reject(m(b), scope(a, b, 'one'), m(a), Date.now());
 		expect(await alarmOf(inbox)).not.toBeNull();
 
 		// the conversation does not know yet; b's Inbox refuses the update, so it is hidden from b
@@ -418,7 +430,7 @@ describe('read receipts', () => {
 		await send(a, b, 'ns', 'one');
 		await send(a, b, 'ns', 'two');
 		const forA = await openInbox(a);
-		await stores.inbox.markRead(b, scope(a, b), 1);
+		await stores.inbox.markRead(m(b), scope(a, b), 1);
 		await forA.until(() => forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 1));
 
 		// a's Inbox unreachable: the receipt waits, the markRead still answers
@@ -441,12 +453,12 @@ describe('read receipts', () => {
 				});
 			};
 		});
-		await stores.inbox.markRead(b, scope(a, b), 2);
-		expect((await stores.inbox.getConversation(a, scope(a, b)))?.otherReadSeq).toBe(1);
+		await stores.inbox.markRead(m(b), scope(a, b), 2);
+		expect((await rowOf(stores, a, scope(a, b)))?.otherReadSeq).toBe(1);
 		expect(await alarmOf(inboxB)).not.toBeNull();
 		failing = false;
 		await runDurableObjectAlarm(inboxB);
-		expect((await stores.inbox.getConversation(a, scope(a, b)))?.otherReadSeq).toBe(2);
+		expect((await rowOf(stores, a, scope(a, b)))?.otherReadSeq).toBe(2);
 		await forA.until(() => forA.frames.some((f) => f.type === 'conversation' && f.conversation.otherReadSeq === 2));
 		forA.ws.close(1000, 'done');
 	});
@@ -458,16 +470,16 @@ describe('read receipts', () => {
 		const inboxA = inboxObject(cfEnv, DOMAIN, a);
 		const owner = {domain: DOMAIN, user: a};
 		// no row yet: the receipt waits, and the row is made with it
-		await inboxA.receiveReceipt(owner, key, 1);
-		await stores.inbox.update({...key, user: a, seq: 1, lastMessageAt: 10, own: true});
-		expect((await stores.inbox.getConversation(a, key))?.otherReadSeq).toBe(1);
+		await inboxA.receiveReceipt(owner, key, '', 1);
+		await stores.inbox.update({...key, user: a, handle: '', seq: 1, lastMessageAt: 10, own: true});
+		expect((await rowOf(stores, a, key))?.otherReadSeq).toBe(1);
 		// ahead of the row: shown at most its lastSeq, in full once the row catches up
-		const before = (await stores.inbox.getConversation(a, key))!;
-		await inboxA.receiveReceipt(owner, key, 3);
-		const ahead = (await stores.inbox.getConversation(a, key))!;
+		const before = (await rowOf(stores, a, key))!;
+		await inboxA.receiveReceipt(owner, key, '', 3);
+		const ahead = (await rowOf(stores, a, key))!;
 		expect([ahead.otherReadSeq, ahead.version]).toEqual([1, before.version]);
-		await stores.inbox.update({...key, user: a, seq: 3, lastMessageAt: 30, own: true});
-		expect((await stores.inbox.getConversation(a, key))?.otherReadSeq).toBe(3);
+		await stores.inbox.update({...key, user: a, handle: '', seq: 3, lastMessageAt: 30, own: true});
+		expect((await rowOf(stores, a, key))?.otherReadSeq).toBe(3);
 	});
 
 	it('drops the pending receipts of a user who stops sharing them', async () => {
@@ -483,13 +495,76 @@ describe('read receipts', () => {
 				},
 			});
 		});
-		await stores.inbox.markRead(b, scope(a, b), 1);
+		await stores.inbox.markRead(m(b), scope(a, b), 1);
 		await stores.inbox.setSettings(b, DOMAIN, {readReceipts: false});
 		const pending = await runInDurableObject(inboxB, (_instance, state) =>
 			state.storage.sql.exec(`SELECT COUNT(*) AS n FROM receipts WHERE seq > sentSeq`).one(),
 		);
 		expect(pending).toEqual({n: 0});
-		expect((await stores.inbox.getConversation(a, scope(a, b)))?.otherReadSeq).toBe(0);
+		expect((await rowOf(stores, a, scope(a, b)))?.otherReadSeq).toBe(0);
+	});
+});
+
+describe('member handles (ADR-0008)', () => {
+	it('between two handles of one account: both rows in its one Inbox object, on its socket, the receipt applied there', async () => {
+		const {stores, send} = setup();
+		const a = address();
+		const [a1, a2] = [
+			{account: a, handle: 'e1'},
+			{account: a, handle: 'e2'},
+		];
+		const socket = await openInbox(a);
+		const result = await send(a1, a2, 'ns', 'to myself');
+		expect(result.pushTo).toEqual([]);
+		await socket.until(
+			() =>
+				new Set(socket.frames.flatMap((f) => (f.type === 'conversation' ? [f.conversation.handle] : []))).size === 2,
+		);
+		const rows = await stores.inbox.getConversations(a, scope(a1, a2));
+		expect(rows.map((row) => [row.handle, row.status, row.lastReadSeq])).toEqual([
+			['e1', 'accepted', 1],
+			['e2', 'accepted', 0],
+		]);
+		await stores.inbox.markRead(a2, scope(a1, a2), 1);
+		const after = await stores.inbox.getConversations(a, scope(a1, a2));
+		expect(after.map((row) => [row.handle, row.otherReadSeq])).toEqual([
+			['e1', 1],
+			['e2', 0],
+		]);
+		// nothing left to retry
+		expect(await alarmOf(inboxObject(cfEnv, DOMAIN, a))).not.toBeNull(); // the socket's expiry
+		const pending = await runInDurableObject(inboxObject(cfEnv, DOMAIN, a), (_instance, state) =>
+			state.storage.sql.exec(`SELECT COUNT(*) AS n FROM receipts WHERE seq > sentSeq`).one(),
+		);
+		expect(pending).toEqual({n: 0});
+		socket.ws.close(1000, 'done');
+	});
+
+	it('propagates an account block to every conversation shared with the account, a member block to that member only', async () => {
+		const {stores, send} = setup();
+		const [a, b] = [address(), address()];
+		const [a1, a2, b1] = [
+			{account: a, handle: 'e1'},
+			{account: a, handle: 'e2'},
+			{account: b, handle: 'e1'},
+		];
+		await send(a1, b1);
+		await send(a2, b1);
+		await stores.inbox.reject(b1, scope(a1, b1), a1, Date.now());
+		expect((await send(a1, b1, 'ns', 'blocked')).hiddenFrom).toBe(b);
+		expect((await send(a2, b1, 'ns', 'not blocked')).hiddenFrom).toBeUndefined();
+		await stores.inbox.block(b, DOMAIN, {account: a}, Date.now());
+		expect((await send(a2, b1, 'ns', 'blocked now')).hiddenFrom).toBe(b);
+		// each Conversation object holds the state: no update was refused by b's Inbox for it
+		for (const key of [scope(a1, b1), scope(a2, b1)]) {
+			const copy = await runInDurableObject(conversationObject(cfEnv, key), (_instance, state) =>
+				state.storage.sql.exec(`SELECT blocking FROM blocks WHERE blocker = ?`, b).one(),
+			);
+			expect(copy).toEqual({blocking: 1});
+		}
+		await stores.inbox.unblock(b, DOMAIN, {account: a});
+		expect((await send(a1, b1, 'ns', 'seen')).hiddenFrom).toBeUndefined();
+		expect((await send(a2, b1, 'ns', 'seen')).hiddenFrom).toBeUndefined();
 	});
 });
 

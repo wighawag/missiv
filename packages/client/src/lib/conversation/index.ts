@@ -29,6 +29,7 @@ import {
 	verifyDomainUser,
 	type OpenedMessage
 } from '$lib/messages.js';
+import type { HandleResolver } from '$lib/handles.js';
 
 /** A message the server returned for another scope than the thread asked for: never opened. */
 function notThisConversation(message: Message): OpenedMessage {
@@ -41,6 +42,8 @@ function notThisConversation(message: Message): OpenedMessage {
 
 export type OtherUser = {
 	address: Address;
+	/** the other member's handle in its account ('' for none, ADR-0008) */
+	handle?: string;
 	name?: string;
 	/** the other user's current key set, set only once its ownership proof is verified */
 	keySet?: PublicKeySet;
@@ -48,7 +51,7 @@ export type OtherUser = {
 	unverifiedKey?: boolean;
 };
 
-/** A conversation of two: the account of the registration and `otherUser`. */
+/** A conversation of two members: the account of the registration (as `handle`) and `otherUser` (as its handle). */
 export type ConversationState = { error?: StoreError; otherUser: OtherUser } & (
 	| // no registered account
 	{ step: 'Idle'; conversationID: undefined }
@@ -100,7 +103,15 @@ export function openOneConversation(params: {
 	endpoint: string;
 	domain: string;
 	namespace: string;
-	otherUser: { address: Address; name?: string };
+	/** which of the account's handles this thread is (ADR-0008; '' or absent for none) */
+	handle?: string;
+	/** the other member: an account, and its handle ('' or absent for none; may be another handle of this account) */
+	otherUser: { address: Address; handle?: string; name?: string };
+	/**
+	 * the app's truth of who holds a handle (ADR-0008): each message with a
+	 * sender handle is shown with `senderHandleStatus` (`unchecked` without one)
+	 */
+	handles?: HandleResolver;
 	/**
 	 * accept the conversation (once) and mark it read up to each newer message
 	 * shown while `visibility` says it is visible (a read receipt to the other
@@ -126,9 +137,12 @@ export function openOneConversation(params: {
 }): CurrentConversation {
 	const api = new API(params.endpoint, params.fetch ? { fetch: params.fetch } : undefined);
 	const { domain, namespace } = params;
+	const handle = params.handle ?? '';
+	const otherHandle = params.otherUser.handle ?? '';
 	// a key is only ever the one this store verified
 	const initialOther: OtherUser = {
 		address: params.otherUser.address,
+		handle: otherHandle,
 		name: params.otherUser.name
 	};
 
@@ -155,7 +169,10 @@ export function openOneConversation(params: {
 			const address = registration.address;
 			const keySet = registration.keySet;
 			const privateKey = keySet.signing.privateKey;
-			const conversationID = getConversationID(address, params.otherUser.address);
+			const conversationID = getConversationID(
+				{ account: address, handle },
+				{ account: params.otherUser.address, handle: otherHandle }
+			);
 			const syncKey = inboxConversationKey({ namespace, conversationID });
 			const reader = { address, domain, keySet };
 			ctx.set({ step: 'Fetching', conversationID, otherUser: initialOther });
@@ -255,13 +272,13 @@ export function openOneConversation(params: {
 					.then(async () => {
 						if (!accepted) {
 							await api.accept(
-								{ type: 'accept', domain, namespace, conversationID },
+								{ type: 'accept', domain, namespace, conversationID, handle },
 								{ privateKey }
 							);
 							accepted = true;
 						}
 						await api.markRead(
-							{ type: 'markRead', domain, namespace, conversationID, seq },
+							{ type: 'markRead', domain, namespace, conversationID, handle, seq },
 							{ privateKey }
 						);
 					})
@@ -300,7 +317,7 @@ export function openOneConversation(params: {
 						message.domain === domain &&
 						message.namespace === namespace &&
 						message.conversationID === conversationID
-							? openMessage(message, reader, api, params.registration.identity)
+							? openMessage(message, reader, api, params.registration.identity, params.handles)
 							: Promise.resolve(notThisConversation(message))
 					)
 				).then((results) => {
@@ -401,7 +418,9 @@ export function openOneConversation(params: {
 					if (
 						conversation.domain !== domain ||
 						conversation.namespace !== namespace ||
-						conversation.conversationID !== conversationID
+						conversation.conversationID !== conversationID ||
+						// between two handles of this account, the other row is the other thread's
+						(conversation.handle ?? '') !== handle
 					) {
 						return;
 					}
@@ -480,8 +499,8 @@ export function openOneConversation(params: {
 		await send(run, (messageID) =>
 			composeMessage({
 				destination: { domain, namespace },
-				sender: run,
-				recipient: { address: otherUser.address, keySet },
+				sender: { ...run, handle },
+				recipient: { address: otherUser.address, handle: otherHandle, keySet },
 				text,
 				messageID
 			})
@@ -493,8 +512,8 @@ export function openOneConversation(params: {
 		await send(run, (messageID) =>
 			composeIntroduction({
 				destination: { domain, namespace },
-				sender: run,
-				recipient: { address: params.otherUser.address },
+				sender: { ...run, handle },
+				recipient: { address: params.otherUser.address, handle: otherHandle },
 				text,
 				messageID
 			})

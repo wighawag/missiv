@@ -19,17 +19,51 @@ describe('a ULID', () => {
 	});
 });
 
-describe('membersOfConversationID', () => {
+describe('a conversationID (ADR-0008)', () => {
 	const a = `0x${'a'.repeat(40)}` as const;
 	const b = `0x${'b'.repeat(40)}` as const;
+	const member = (account: `0x${string}`, handle = '') => ({account, handle});
 
-	it('answers the two members of a 1:1 conversationID', () => {
-		expect(membersOfConversationID(conversationIDOf([a, b]))).toEqual([b, a]);
+	it('is the two members, the greater first, joined by a comma', () => {
+		expect(conversationIDOf([a, b])).toBe(`${b},${a}`);
+		expect(conversationIDOf([member(a, 'e1'), member(b, 'e2')])).toBe(`${b}.e2,${a}.e1`);
+		expect(conversationIDOf([member(b, 'e2'), member(a, 'e1')])).toBe(`${b}.e2,${a}.e1`);
+		// an address in any case is the account, lowercased
+		expect(conversationIDOf([a.toUpperCase().replace('0X', '0x') as `0x${string}`, b])).toBe(`${b},${a}`);
 	});
 
-	it('answers none for another form: the other order, an account with itself, a group', () => {
-		expect(membersOfConversationID(`${a}${b}`)).toBeUndefined();
-		expect(membersOfConversationID(`${a}${a}`)).toBeUndefined();
-		expect(membersOfConversationID(conversationIDOf([a, b, `0x${'c'.repeat(40)}`]))).toBeUndefined();
+	it('is between two handles of one account, or an account and one of its handles', () => {
+		expect(conversationIDOf([member(a, 'e1'), member(a, 'e2')])).toBe(`${a}.e2,${a}.e1`);
+		expect(conversationIDOf([a, member(a, 'e1')])).toBe(`${a}.e1,${a}`);
+	});
+
+	it('is never of one member with itself, nor of other than two members', () => {
+		expect(() => conversationIDOf([a, a])).toThrow();
+		expect(() => conversationIDOf([member(a, 'e1'), member(a, 'e1')])).toThrow();
+		expect(() => conversationIDOf([a, b, `0x${'c'.repeat(40)}`])).toThrow();
+		expect(() => conversationIDOf([member(a, 'not.a.handle'), b])).toThrow();
+		expect(() => conversationIDOf([member(a, 'x'.repeat(65)), b])).toThrow();
+	});
+
+	it('names its two members back', () => {
+		expect(membersOfConversationID(conversationIDOf([a, b]))).toEqual([member(b), member(a)]);
+		expect(membersOfConversationID(conversationIDOf([member(a, 'e1'), member(a, 'e2')]))).toEqual([
+			member(a, 'e2'),
+			member(a, 'e1'),
+		]);
+		const longest = conversationIDOf([member(a, 'x'.repeat(64)), member(b, 'y'.repeat(64))]);
+		expect(longest.length).toBe(215);
+		expect(membersOfConversationID(longest)).toEqual([member(b, 'y'.repeat(64)), member(a, 'x'.repeat(64))]);
+	});
+
+	it('names none for another form: the other order, a member with itself, 0.6 forms, a malformed member', () => {
+		expect(membersOfConversationID(`${a},${b}`)).toBeUndefined();
+		expect(membersOfConversationID(`${a},${a}`)).toBeUndefined();
+		expect(membersOfConversationID(`${b}${a}`)).toBeUndefined();
+		expect(membersOfConversationID(`0x${'c'.repeat(64)}`)).toBeUndefined();
+		expect(membersOfConversationID(`${b}.,${a}`)).toBeUndefined();
+		expect(membersOfConversationID(`${b}.a:b,${a}`)).toBeUndefined();
+		expect(membersOfConversationID(`${b.toUpperCase()},${a}`)).toBeUndefined();
+		expect(membersOfConversationID(`${b},${a},${a}`)).toBeUndefined();
 	});
 });
