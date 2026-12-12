@@ -24,7 +24,7 @@ When a direct message arrives, the server asks push-notification-server (`PUSH_S
 
 - `title`: `New message`; `body`: `From 0xaaaa...aaaa`.
 - `tag`: `missiv:<conversationID>`, so a newer message of a conversation replaces the older notification.
-- `data.missiv`: `MissivPushData` from `@missiv/common` (`type: 'message'`, `domain`, `namespace`, `conversationID`, `messageID`, `sender`, `recipient`), checked with `readMissivPushData`.
+- `data.missiv`: `MissivPushData` from `@missiv/common` (`type: 'message'`, `domain`, `namespace`, `conversationID`, `messageID`, `sender`, `senderHandle`, `recipient`, `recipientHandle`; the handles name which of the two accounts' identities the message is from and for, ADR-0008, '' for none), checked with `readMissivPushData`.
 - `navigate`: the app's root (its registered `appOrigin`, else `https://<domain>`), never an app route, with a hand-off as its fragment: `/#push-handoff=<base64url JSON>`.
 
 Adding a field to `data.missiv` or to the hand-off is compatible, and the readers ignore unknown fields. Renaming, removing or changing the meaning of a field is a new `type` value.
@@ -39,11 +39,11 @@ Two browser facts decide how an app gets there:
 So an app does both:
 
 - **Where its service worker runs**, the worker shows the notification itself, without `navigate` in `showNotification`'s options (or the click never reaches it), and routes from `data.missiv` on `notificationclick`.
-- **Everywhere**, the page calls `consumePushHandoff()` from `@missiv/common` on load and on `hashchange`, and passes its `missiv` to `readMissivPushHandoff`, which gives `{type, namespace, conversationID, recipient}`. It removes the hand-off from the URL as it reads it, so a reload, a bookmark or a shared link never replays it.
+- **Everywhere**, the page calls `consumePushHandoff()` from `@missiv/common` on load and on `hashchange`, and passes its `missiv` to `readMissivPushHandoff`, which gives `{type, namespace, conversationID, recipient, recipientHandle}`. It removes the hand-off from the URL as it reads it, so a reload, a bookmark or a shared link never replays it.
 
 The hand-off carries references only, since the URL ends up in the browser's history: the app fetches the rest by id.
 
-`recipient` is the account the push is for. A device can be registered for several accounts, so before opening the conversation the app compares it with the account it is connected as, and when they differ tells the user ("this message is for 0xbbbb...bbbb") or offers to switch, rather than opening a conversation the connected account is not in.
+`recipient` is the account the push is for (and `recipientHandle` which of its handles' threads to open). A device can be registered for several accounts, so before opening the conversation the app compares it with the account it is connected as, and when they differ tells the user ("this message is for 0xbbbb...bbbb") or offers to switch, rather than opening a conversation the connected account is not in.
 
 There is no opt-in. An app that routes on the URL fragment must call `consumePushHandoff()` before its router reads the URL, and register its `hashchange` listener before the router's (or in the capture phase on `window`).
 
@@ -53,7 +53,7 @@ The format is generic, so another service pushing to the same app can use it (`w
 - hand-off: `{"missiv":{"type":"message","namespace":"","conversationID":"0xconv","recipient":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`
 - output: `https://app.example/#/conversations?x=1&push-handoff=eyJtaXNzaXYiOnsidHlwZSI6Im1lc3NhZ2UiLCJuYW1lc3BhY2UiOiIiLCJjb252ZXJzYXRpb25JRCI6IjB4Y29udiIsInJlY2lwaWVudCI6IjB4YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiJ9fQ`
 
-With every field at its schema maximum, a push message is about 2.1 KB with ASCII values and 2.8 KB with a JSON-escaped namespace. Web Push carries about 3993 bytes of plaintext.
+With every field at its schema maximum, a push message is about 2.4 KB with ASCII values and 3.1 KB with a JSON-escaped namespace. Web Push carries about 3993 bytes of plaintext.
 
 
 ## Getting Started

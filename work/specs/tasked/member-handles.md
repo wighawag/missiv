@@ -74,4 +74,4 @@ The design is settled with the human (ADR-0008); no open question blocks tasking
 ## Further Notes
 
 - Downstream, after this lands: push-notification-server accepts (or passes through) the two handle fields; conquest's adapter (`missiv-broker.ts`) uses handles instead of routing in the content and stops refusing same-account messages, its resolver the empire's owner or controller on chain with the transfer events, and writes empire ids as 64 hex characters; jolly-roger's `with/messaging` shows members with their handles and takes the app's resolver.
-- Source of the design: the human's session of 2026-12-11 with missiv/member-handles, from the idea note `work/notes/ideas/member-handles-for-per-identity-threads.md` (dischargeable once this spec and ADR-0008 are accepted).
+- Source of the design: the human's session of 2026-12-11 with missiv/member-handles, from the idea note `work/notes/ideas/member-handles-for-per-identity-threads.md` (discharged into this spec and ADR-0008; in git history).

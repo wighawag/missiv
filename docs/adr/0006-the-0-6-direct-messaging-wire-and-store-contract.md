@@ -2,6 +2,8 @@
 status: proposed
 ---
 
+> Amended by ADR-0008 (member handles, 2026-12-11): a member of a conversation is an account and an app-chosen handle; the 1:1 conversationID is the two members, `<greater>,<lesser>`; the signed header gains `senderHandle`; inbox rows, statuses, read points and blocks are keyed by member (a block names a member or a whole account); two handles of one account may message each other. What follows still holds with "member" read that way.
+
 # The 0.6 direct-messaging wire and store contract
 
 The contract the 0.6 tasks build against (spec `scalable-direct-messaging`, tasked 2026-11-27; keys and crypto in ADR-0004, store ports in ADR-0005). Recorded as a decision because each rule below was a real choice that is costly to change once clients exist, and several were corrected by review before any code.
