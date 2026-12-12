@@ -348,4 +348,54 @@ describe('the stores, one empire at a time', () => {
 		stop();
 		expect(listeners.size).toBe(0);
 	});
+
+	it('checks again a message whose opening raced an advance of the resolver', async () => {
+		const url = await h.listen();
+		await h.send({from: C, fromHandle: 'x', to: B, toHandle: 'b', content: 'x is mine now'});
+		const stale = {holdings: [{account: A.address as Address}], knownUntil: 0};
+		const fresh = {
+			holdings: [
+				{account: A.address as Address, until: 1},
+				{account: C.address as Address, from: 1},
+			],
+			knownUntil: Date.now() + 60_000,
+		};
+		let advanced = false;
+		const listeners = new Set<() => void>();
+		const handles: HandleResolver = {
+			// the first answer is the stale one, given after the resolver already advanced
+			async holdings() {
+				if (!advanced) {
+					advanced = true;
+					for (const listener of listeners) listener();
+					return stale;
+				}
+				return fresh;
+			},
+			onAdvance(listener) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		};
+		const thread = openOneConversation({
+			registration: registrationOf(writable<Account>(accountOf(B)), url),
+			endpoint: url,
+			domain: DOMAIN,
+			namespace: NAMESPACE,
+			handle: 'b',
+			otherUser: {address: C.address, handle: 'x'},
+			handles,
+			retryDelayMs: 10,
+		});
+		const stop = thread.subscribe(() => {});
+		await until(
+			thread,
+			(c) =>
+				c.step === 'Fetched' &&
+				c.messages.length === 1 &&
+				!c.messages[0].error &&
+				c.messages[0].senderHandleStatus === 'held',
+		);
+		stop();
+	});
 });

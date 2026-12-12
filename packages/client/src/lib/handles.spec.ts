@@ -150,4 +150,22 @@ describe("a handle's timeline", () => {
 			)
 		).toEqual(['hello from Y', `${Y}->${Z}`, 'hello from Z', 'after knownUntil (provisional)']);
 	});
+
+	it('judges a message stored exactly at knownUntil, and draws a transfer where the holdings date it, past knownUntil too', () => {
+		const show = (knownUntil: number) =>
+			handleTimeline({
+				handle: 'x',
+				threads: [
+					{ account: Y, messages: [{ seq: 1, serverTimestamp: 900, text: 'at knownUntil' }] },
+					{ account: Z, messages: [{ seq: 1, serverTimestamp: 1100, text: 'from Z' }] }
+				],
+				holdings,
+				knownUntil
+			}).map((entry) =>
+				entry.type === 'message'
+					? `${entry.message.text}${entry.provisional ? ' (provisional)' : ''}`
+					: `${entry.from}->${entry.to}`
+			);
+		expect(show(900)).toEqual(['at knownUntil', `${Y}->${Z}`, 'from Z (provisional)']);
+	});
 });

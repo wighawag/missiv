@@ -13,8 +13,9 @@
 // A resolver whose source can lag (an indexer behind the chain, a replica, a
 // cache) says how far it has synced, `knownUntil`: a message stored after
 // that is `pending` (the resolver cannot judge it yet), never `not-held`. The
-// app keeps a pending message, does not move a read cursor past it, and opens
-// it again once the resolver has advanced: a handle status is never cached,
+// app keeps a pending message, does not move its own processing cursor past it
+// (missiv's read point, `markRead`, is about reading, and may cover it), and
+// opens it again once the resolver has advanced: a handle status is never cached,
 // so opening a message again is the re-check (a resolver with `onAdvance`
 // lets missiv's conversation store do that on its own).
 import type { Address } from '@missiv/common';

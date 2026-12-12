@@ -29,7 +29,7 @@ import {
 	verifyDomainUser,
 	type OpenedMessage
 } from '$lib/messages.js';
-import { checkSenderHandle, type HandleResolver } from '$lib/handles.js';
+import { checkSenderHandle, type HandleResolver, type HandleStatus } from '$lib/handles.js';
 
 /** A message the server returned for another scope than the thread asked for: never opened. */
 function notThisConversation(message: Message): OpenedMessage {
@@ -193,6 +193,11 @@ export function openOneConversation(params: {
 			/** seqs whose opening failed (a key set fetch): the sync cursor stays below them */
 			const failed = new Set<number>();
 			let opened: OpenedMessage[] = [];
+			/** a recheck of the pending messages is running, and another was asked meanwhile */
+			let rechecking = false;
+			let recheckAgain = false;
+			/** how many times the resolver advanced while this run is active (a message opened across one is checked again) */
+			let advances = 0;
 			let fetched = false;
 			let stopFetch: (() => void) | undefined;
 
@@ -315,6 +320,8 @@ export function openOneConversation(params: {
 					await Promise.all(inFlight);
 					return;
 				}
+				// an advance of the resolver while these open is not seen by them: checked again below
+				const advancesAtStart = advances;
 				const settled = Promise.allSettled(
 					fresh.map((message) =>
 						message.domain === domain &&
@@ -340,6 +347,12 @@ export function openOneConversation(params: {
 					});
 					opened = [...opened, ...done].sort((a, b) => a.seq - b.seq);
 					publish();
+					if (
+						advances !== advancesAtStart &&
+						done.some((m) => !m.error && m.senderHandleStatus === 'pending')
+					) {
+						void recheckPending();
+					}
 				});
 				for (const message of fresh) opening.set(message.seq, settled);
 				try {
@@ -447,8 +460,6 @@ export function openOneConversation(params: {
 			 * The resolver advanced: the messages shown `pending` are checked again
 			 * (one pass at a time, another queued behind it when it advances meanwhile).
 			 */
-			let rechecking = false;
-			let recheckAgain = false;
 			async function recheckPending() {
 				if (rechecking) {
 					recheckAgain = true;
@@ -460,23 +471,40 @@ export function openOneConversation(params: {
 						recheckAgain = false;
 						const pending = opened.filter((m) => !m.error && m.senderHandleStatus === 'pending');
 						if (pending.length === 0) break;
-						const statuses = await Promise.all(
+						// each on its own: a resolver call that throws leaves that message pending
+						const results = await Promise.allSettled(
 							pending.map((m) => checkSenderHandle(m as Message & typeof m, params.handles))
 						);
 						if (!ctx.active) return;
-						const bySeq = new Map(pending.map((m, i) => [m.seq, statuses[i]]));
+						const bySeq = new Map<number, HandleStatus>();
+						let failure: unknown;
+						results.forEach((result, i) => {
+							if (result.status === 'fulfilled') bySeq.set(pending[i].seq, result.value);
+							else failure = result.reason;
+						});
 						opened = opened.map((m) =>
 							!m.error && bySeq.has(m.seq) ? { ...m, senderHandleStatus: bySeq.get(m.seq) } : m
 						);
+						if (failure === undefined) {
+							// a pass that judged every message clears an earlier failure's error
+							ctx.update((state) =>
+								state.error?.message.startsWith('failed to check a sender handle')
+									? ({ ...state, error: undefined } as ConversationState)
+									: state
+							);
+						} else {
+							setError('failed to check a sender handle')(failure);
+						}
 						publish();
-					} while (recheckAgain);
-				} catch (err) {
-					setError('failed to check a sender handle')(err);
+					} while (recheckAgain && ctx.active);
 				} finally {
 					rechecking = false;
 				}
 			}
-			const stopAdvance = params.handles?.onAdvance?.(() => void recheckPending());
+			const stopAdvance = params.handles?.onAdvance?.(() => {
+				advances++;
+				void recheckPending();
+			});
 
 			const stopVisibility = visibility.onChange(() => markIfNeeded());
 			const run = { address, keySet, conversationID, add };

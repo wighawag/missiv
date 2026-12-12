@@ -36,6 +36,8 @@ Recorded at the choice sites (`packages/client/src/lib/handles.ts`, `conversatio
 - **`knownUntil` is inclusive**: a message stored at `knownUntil` is judged, after it is `pending`. The resolver promises its holdings are right up to that time.
 - **`handleTimeline`**: every message after `knownUntil` is `provisional` ("checking sender"); markers are drawn as the holdings date them. Cutting the current holder's open-ended holding at `knownUntil` was rejected: it would draw a transfer to nobody that never happened.
 - **Progress signal: added, optional.** `HandleResolver.onAdvance(listener)` (returns its stop); `openOneConversation` subscribes while active and checks its `pending` messages again at each call, one pass at a time. Without it, the app re-opens the thread or the message (`openMessage`) once its source advanced. The list store needs none (it shows rows, not messages).
+- **A message opened across an advance is checked again**: the store counts the resolver's advances, and a batch that finishes opening after one, with a pending message, re-runs the check (review). A resolver call that throws leaves that message pending and sets the store's error, which the next pass that judges every message clears.
+- **"Do not move a read cursor past a pending message" means the app's own processing cursor**: missiv's read point (`markRead`) is about reading and may cover a pending message the user saw.
 - **`pending` is never cached**, as no handle status is: opening a message again is the re-check, at no cost to missiv's server.
 
 ## Blocked by
