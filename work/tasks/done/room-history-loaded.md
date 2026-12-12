@@ -19,11 +19,22 @@ Build, in the room store only (the server already sends what is needed):
 
 ## Acceptance criteria
 
-- [ ] `openRoom`'s Connected state has `historyLoaded: boolean`, with the behaviour above.
-- [ ] Tests in the room store's style (fake sockets): false on open; true only once the newest page's messages are opened (a page whose key-set fetch is slow, while a live message opens first, shows the live message with `historyLoaded: false` and the page's `hasOlder` not yet published); true for an empty page; reset to false on a reconnect; unchanged by a live message, presence and a `loadOlder` page; in a gated room false until the admission's page, back to false on its own `quit`; overlapping newest pages, the later decides.
-- [ ] The client-server test of the room (real in-process room) shows `historyLoaded` turning true for an empty and a non-empty room.
-- [ ] README, JSDoc and `docs/architecture.md` describe it; a changeset for `@missiv/client`.
-- [ ] The `dorfl.json` verify gate green (packaging, format, build, test on every package and platform).
+- [x] `openRoom`'s Connected state has `historyLoaded: boolean`, with the behaviour above.
+- [x] Tests in the room store's style (fake sockets): false on open; true only once the newest page's messages are opened (a page whose key-set fetch is slow, while a live message opens first, shows the live message with `historyLoaded: false` and the page's `hasOlder` not yet published); true for an empty page; reset to false on a reconnect; unchanged by a live message, presence and a `loadOlder` page; in a gated room false until the admission's page, back to false on its own `quit`; overlapping newest pages, the later decides.
+- [x] The client-server test of the room (real in-process room) shows `historyLoaded` turning true for an empty and a non-empty room.
+- [x] README, JSDoc and `docs/architecture.md` describe it; a changeset for `@missiv/client`.
+- [x] The `dorfl.json` verify gate green (packaging, format, build, test on every package and platform).
+
+## Decisions
+
+Recorded at the choice sites (`packages/client/src/lib/room/index.ts`: the `Connected` type, `receive`, the `history` and `quit` frames, `loadOlder`); none meets the ADR gate (easy to reverse, no users). The idea note this came from is discharged (deleted; it is at missiv `db12cfb`, `work/notes/ideas/room-history-loaded-flag.md`).
+
+- **A page names the newest page it follows.** Each newest page received (and, in a gated room, its own `quit`) advances a counter; a page (newest, or one `loadOlder` asked for) that finishes opening after a newer newest page came is dropped whole, messages included: it may not join the newer page (a gap below its floor). So only the last newest page turns `historyLoaded` true, and stale pages never show.
+- **`hasOlder` is set when its page is shown**, for `loadOlder` pages as for the newest one, so `hasOlder` and `messages` are always published together.
+- **`loadOlder()` is a no-op until `historyLoaded`**: it pages back from the newest page, so before that it is a no-op (as it is without `hasOlder`).
+- **A `loadOlder` answer that comes after a newest page overtook it is ignored**, and `loadingOlder` ends with that newest page (before, the answer was shown as a stray page and `loadingOlder` could stay true for the socket's life). A gated room's own `quit` ends `loadingOlder` too.
+- **A newest page arriving while `historyLoaded` is true turns it false at once**. On the wire a gated session's own `quit` always comes first (the server sends it to the session before it stops reading), so this is only a guard.
+- **"Gated" is read from the room name** (`@<domain>!<authorization>`), the same rule as the server's; a public room's logout leaves `historyLoaded` as it is, since the reader keeps reading.
 
 ## Blocked by
 

@@ -50,7 +50,19 @@ type Connected = {
 	/** in seq order, oldest first; ours still pending last */
 	messages: ChatMessage[];
 	users: ChatUser[];
-	/** older messages remain in the room's history (`loadOlder`) */
+	/**
+	 * The newest page the room sent this socket (on opening; in a gated room on
+	 * the admission) has arrived and every message in it is opened and shown,
+	 * an empty room's included. False from each socket open until then; in a
+	 * gated room also while not admitted and again from its own `quit` (a
+	 * logout or a demotion) until the next admission's page. Live messages,
+	 * presence and `loadOlder` pages leave it as it is. Once true, `messages`
+	 * holds the newest page (and any older pages loaded since) and `hasOlder`
+	 * is the room's answer for the oldest page shown. In a gated room, read it
+	 * with `loginStatus`.
+	 */
+	historyLoaded: boolean;
+	/** older messages remain in the room's history (`loadOlder`), as of the last page shown */
 	hasOlder: boolean;
 	loadingOlder?: boolean;
 };
@@ -105,7 +117,8 @@ function roomNameOf(url: string): string {
  * (another account gets a new socket, so a fresh challenge), logged in as
  * `handle` ('' by default: the account itself; a contract-gated room whose
  * call names `(handle)` admits a 32-byte handle, 64 hex characters). On
- * opening (a gated room: once admitted) the room sends its newest page;
+ * opening (a gated room: once admitted) the room sends its newest page,
+ * `historyLoaded` once it is opened and shown (an empty room's included);
  * `loadOlder()` asks for the page before the oldest shown. Each message is
  * checked on its own (`openRoomMessage`: the sender's key set by keyRef
  * through `getKeySet` at `endpoint`, its signature, and with `handles` its
@@ -146,6 +159,8 @@ export function openRoom(params: {
 	);
 	const roomName = roomNameOf(params.url);
 	const domain = domainOfRoom(roomName);
+	/** a contract-gated room (`@<domain>!<authorization>`): read only while admitted */
+	const gated = roomName.includes('!');
 	const handle = params.handle ?? '';
 
 	/** the current run's actions, while subscribed */
@@ -180,6 +195,10 @@ export function openRoom(params: {
 			/** the composed messages awaiting their relay, by messageID (a `stale` refusal composes again) */
 			let outgoing = new Map<string, RoomMessageToSend>();
 			let hasOlder = false;
+			/** the newest page is opened and shown (`historyLoaded`) */
+			let historyLoaded = false;
+			/** counts the newest pages received on this socket (and its own quits in a gated room): only the last one's opening counts */
+			let newestPage = 0;
 			let oldestAsked: number | undefined;
 			/** each socket's messages opened in their arrival order per socket, so a stale one never lands */
 			let generation = 0;
@@ -196,13 +215,28 @@ export function openRoom(params: {
 				const room = connected();
 				if (!room || !ctx.active) return;
 				const messages = [...shown.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-				ctx.set({ ...room, messages: [...messages, ...pending], hasOlder, ...extra } as Room);
+				ctx.set({
+					...room,
+					messages: [...messages, ...pending],
+					hasOlder,
+					historyLoaded,
+					...extra
+				} as Room);
 			}
 
-			/** open received messages (each on its own), then show them; ours leave the pending list */
+			/**
+			 * open received messages (each on its own), then show them; ours leave the pending list.
+			 * A page (`newest`, or `older`: the one `loadOlder` asked for) names the newest page it
+			 * follows (`newestPage`) and the room's `hasMore`; once opened it is shown only if no newer
+			 * newest page came meanwhile (it may not join that one), and then sets `hasOlder`, so
+			 * `hasOlder` is published with the page it describes.
+			 */
 			async function receive(
 				messages: RoomMessage[],
-				options: { newest?: boolean; page?: boolean } = {}
+				options: {
+					newest?: { page: number; hasMore: boolean };
+					older?: { page: number; hasMore: boolean };
+				} = {}
 			) {
 				const run = generation;
 				const opened = await Promise.allSettled(
@@ -213,6 +247,11 @@ export function openRoom(params: {
 					)
 				);
 				if (run !== generation || !ctx.active) return;
+				const page = options.newest ?? options.older;
+				if (page && page.page !== newestPage) {
+					// a newer newest page came while this one was opened: it is the one shown (loadingOlder ends with it)
+					return;
+				}
 				if (options.newest) {
 					// the newest page (on opening, or on an admission after a demotion): what was shown below it goes,
 					// so `loadOlder` pages back from it with no gap; a live message above it (opened first) stays
@@ -244,9 +283,13 @@ export function openRoom(params: {
 					pending = pending.filter((p) => p.messageID !== message.messageID);
 					outgoing.delete(message.messageID);
 				});
+				if (page) hasOlder = page.hasMore;
+				if (options.newest) historyLoaded = true;
 				const failure = opened.find((result) => result.status === 'rejected');
 				publish({
-					...(options.page ? { loadingOlder: false } : {}),
+					// `loadingOlder` ends once its page is shown (so a scroll asks from its oldest), or with
+					// the newest page that overtook it
+					...(page ? { loadingOlder: false } : {}),
 					...(failure?.status === 'rejected'
 						? { error: { message: 'failed to check a room message', cause: failure.reason } }
 						: {})
@@ -269,6 +312,8 @@ export function openRoom(params: {
 				);
 				outgoing = new Map();
 				hasOlder = false;
+				historyLoaded = false;
+				newestPage++;
 				oldestAsked = undefined;
 				const ws = websocket;
 				heartbeat?.stop();
@@ -293,7 +338,8 @@ export function openRoom(params: {
 								address,
 								messages: [],
 								users: [],
-								hasOlder: false
+								hasOlder: false,
+								historyLoaded: false
 							}
 						: {
 								step: 'Connected',
@@ -301,7 +347,8 @@ export function openRoom(params: {
 								address: undefined,
 								messages: [],
 								users: [],
-								hasOlder: false
+								hasOlder: false,
+								historyLoaded: false
 							}
 				);
 			}
@@ -336,15 +383,25 @@ export function openRoom(params: {
 						return;
 					}
 					case 'history': {
-						// the newest page (no `before`), or the page `loadOlder` asked for
-						const newest = frame.before === undefined;
-						const asked = !newest && frame.before === oldestAsked;
-						if (newest || asked) {
-							hasOlder = frame.hasMore;
+						if (frame.before === undefined) {
+							// the newest page (on opening, or on an admission): it overtakes a page asked before it
+							newestPage++;
 							oldestAsked = undefined;
+							if (historyLoaded) {
+								historyLoaded = false;
+								ctx.set({ ...room, historyLoaded });
+							}
+							receive(frame.messages, {
+								newest: { page: newestPage, hasMore: frame.hasMore }
+							}).catch(() => {});
+						} else if (frame.before === oldestAsked) {
+							// the page `loadOlder` asked for
+							oldestAsked = undefined;
+							receive(frame.messages, {
+								older: { page: newestPage, hasMore: frame.hasMore }
+							}).catch(() => {});
 						}
-						// `loadingOlder` ends once the page is shown, so a scroll asks from its oldest
-						receive(frame.messages, { newest, page: asked }).catch(() => {});
+						// any other: a page asked before a newest page that overtook it, which it may not join
 						return;
 					}
 					case 'message': {
@@ -378,13 +435,21 @@ export function openRoom(params: {
 					case 'quit': {
 						const users = withoutSession(room.users, frame.id);
 						if (room.loginStatus === 'LoggedIn' && frame.id === room.session.id) {
-							// a logout, or a demotion by the room's contract (its error came first)
+							// a logout, or a demotion by the room's contract (its error came first). A gated room
+							// stops sending to it until the next admission, whose newest page is awaited afresh
+							// (a page or a loadOlder answer still on its way is dropped)
+							if (gated) {
+								historyLoaded = false;
+								newestPage++;
+								oldestAsked = undefined;
+							}
 							ctx.set({
 								...room,
 								loginStatus: 'LoggedOut',
 								session: room.session,
 								users,
-								loggingIn: false
+								loggingIn: false,
+								...(gated ? { historyLoaded: false, loadingOlder: false } : {})
 							});
 						} else {
 							ctx.set({ ...room, users });
@@ -573,7 +638,8 @@ export function openRoom(params: {
 
 			function loadOlder() {
 				const room = connected();
-				if (!room || !hasOlder || room.loadingOlder) return;
+				// it pages back from the newest page, once shown
+				if (!room || !historyLoaded || !hasOlder || room.loadingOlder) return;
 				const oldest = Math.min(...[...shown.keys()]);
 				if (!Number.isFinite(oldest)) return;
 				oldestAsked = oldest;
@@ -609,7 +675,7 @@ export function openRoom(params: {
 		async sendMessage(content: string) {
 			await requireRun().send(content);
 		},
-		/** ask for the page of history before the oldest message shown (no-op without `hasOlder`, or while one is asked) */
+		/** ask for the page of history before the oldest message shown (no-op before `historyLoaded`, without `hasOlder`, or while one is asked) */
 		loadOlder: () => requireRun().loadOlder(),
 		login: () => requireRun().login(),
 		logout: () => requireRun().logout(),

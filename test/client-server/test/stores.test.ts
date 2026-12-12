@@ -648,7 +648,12 @@ describe('room', () => {
 		const stop = hold(store);
 		const newest = await until(store, (r) => r.step === 'Connected' && r.messages.length === 50);
 		if (newest.step !== 'Connected') throw new Error('unreachable');
-		expect([newest.hasOlder, newest.messages[0].content, newest.messages[48].content]).toEqual([true, 'm12', 'm60']);
+		expect([newest.historyLoaded, newest.hasOlder, newest.messages[0].content, newest.messages[48].content]).toEqual([
+			true,
+			true,
+			'm12',
+			'm60',
+		]);
 		// the message from another room is shown unverified, whatever its signature
 		expect(newest.messages[49].error?.code).toBe('unverified');
 		store.loadOlder();
@@ -698,9 +703,11 @@ describe('room', () => {
 			);
 		}
 		const {createWebSocket} = inProcessSockets();
-		// the reader reads A's key set slowly: the page opens after B's live message
+		// the reader's fetch of A's key set is held back: the page opens after B's live message
+		let releasePage!: () => void;
+		const pageHeld = new Promise<void>((resolve) => (releasePage = resolve));
 		const slow = (async (input: any, init?: any) => {
-			if (typeof init?.body === 'string' && init.body.includes(keyRefA)) await wait(200);
+			if (typeof init?.body === 'string' && init.body.includes(keyRefA)) await pageHeld;
 			return (h.app.request as any)(input, init);
 		}) as typeof fetch;
 		const reader = openRoom({
@@ -716,7 +723,17 @@ describe('room', () => {
 		await until(writer, (r) => r.step === 'Connected' && r.loginStatus === 'LoggedIn');
 		await wait(5);
 		await writer.sendMessage('live');
-		await until(reader, (r) => r.step === 'Connected' && r.messages.some((m) => m.content === 'page 1'));
+		// the live message is shown first, the newest page not yet loaded
+		const live = await until(reader, (r) => r.step === 'Connected' && r.messages.some((m) => m.content === 'live'));
+		expect(live.step === 'Connected' && [live.historyLoaded, live.messages.length]).toEqual([false, 1]);
+		releasePage();
+		const loaded = await until(reader, (r) => r.step === 'Connected' && r.historyLoaded);
+		expect(loaded.step === 'Connected' && loaded.messages.map((m) => m.content)).toEqual([
+			'page 1',
+			'page 2',
+			'page 3',
+			'live',
+		]);
 		await wait(20);
 		const after = get(reader);
 		expect(after.step === 'Connected' && after.messages.map((m) => m.content)).toEqual([
@@ -799,8 +816,13 @@ describe('room', () => {
 			createWebSocket,
 		});
 		const stop = hold(room);
-		const state = await until(room, (r) => r.step === 'Connected');
-		expect(state.step === 'Connected' && state.loginStatus).toBe('NoAccount');
+		const state = await until(room, (r) => r.step === 'Connected' && r.historyLoaded);
+		// an empty room's page: loaded, with nothing in it
+		expect(state.step === 'Connected' && [state.loginStatus, state.messages, state.hasOlder]).toEqual([
+			'NoAccount',
+			[],
+			false,
+		]);
 		await expect(room.sendMessage('x')).rejects.toThrow(/not logged in/);
 		stop();
 	});

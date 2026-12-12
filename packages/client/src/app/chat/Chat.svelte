@@ -49,8 +49,10 @@
 				<p class="loading">connecting..</p>
 			{:else}
 				{#if $room.hasOlder}
-					<button class="btn-older" onclick={() => room.loadOlder()} disabled={$room.loadingOlder}
-						>older messages</button
+					<button
+						class="btn-older"
+						onclick={() => room.loadOlder()}
+						disabled={$room.loadingOlder || !$room.historyLoaded}>older messages</button
 					>
 				{/if}
 				{#each $room.messages as message}
