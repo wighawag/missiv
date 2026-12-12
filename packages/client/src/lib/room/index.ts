@@ -18,7 +18,7 @@ import {
 import { API, toPrivateKey, type FetchFunction } from '$lib/API.js';
 import { startHeartbeat, type Heartbeat } from '$lib/utils/heartbeat.js';
 import { keyRefOf, openRoomMessage, publicKeySetOf } from '$lib/messages.js';
-import type { HandleResolver, HandleStatus } from '$lib/handles.js';
+import { checkSenderHandle, type HandleResolver, type HandleStatus } from '$lib/handles.js';
 
 /**
  * A room message (ADR-0009), signed by its sender and checked here, each on its
@@ -200,14 +200,24 @@ export function openRoom(params: {
 			}
 
 			/** open received messages (each on its own), then show them; ours leave the pending list */
-			async function receive(messages: RoomMessage[]) {
+			async function receive(
+				messages: RoomMessage[],
+				options: { newest?: boolean; page?: boolean } = {}
+			) {
 				const run = generation;
 				const opened = await Promise.allSettled(
 					messages.map((message) =>
-						openRoomMessage(message, api, params.registration.identity, params.handles)
+						openRoomMessage(message, api, params.registration.identity, params.handles, {
+							room: roomName
+						})
 					)
 				);
 				if (run !== generation || !ctx.active) return;
+				if (options.newest) {
+					// the newest page (on opening, or on an admission after a demotion): it replaces what was shown,
+					// so `loadOlder` pages back from it with no gap
+					shown = new Map();
+				}
 				opened.forEach((result, i) => {
 					const message = messages[i];
 					const chat: ChatMessage = {
@@ -232,23 +242,28 @@ export function openRoom(params: {
 					outgoing.delete(message.messageID);
 				});
 				const failure = opened.find((result) => result.status === 'rejected');
-				publish(
-					failure?.status === 'rejected'
-						? {
-								error: {
-									message: 'failed to check a room message',
-									cause: failure.reason
-								}
-							}
-						: {}
-				);
+				publish({
+					...(options.page ? { loadingOlder: false } : {}),
+					...(failure?.status === 'rejected'
+						? { error: { message: 'failed to check a room message', cause: failure.reason } }
+						: {})
+				});
 			}
 
 			function onOpen() {
 				failures = 0;
 				generation++;
 				shown = new Map();
-				pending = [];
+				// ours not relayed before the socket was lost: failed (one the room stored shows from its history)
+				pending = pending.map((p) =>
+					p.pending
+						? {
+								...p,
+								pending: false,
+								failed: { message: 'disconnected before the room relayed it' }
+							}
+						: p
+				);
 				outgoing = new Map();
 				hasOlder = false;
 				oldestAsked = undefined;
@@ -319,12 +334,14 @@ export function openRoom(params: {
 					}
 					case 'history': {
 						// the newest page (no `before`), or the page `loadOlder` asked for
-						if (frame.before === undefined || frame.before === oldestAsked) {
+						const newest = frame.before === undefined;
+						const asked = !newest && frame.before === oldestAsked;
+						if (newest || asked) {
 							hasOlder = frame.hasMore;
 							oldestAsked = undefined;
 						}
-						publish({ loadingOlder: false });
-						receive(frame.messages).catch(() => {});
+						// `loadingOlder` ends once the page is shown, so a scroll asks from its oldest
+						receive(frame.messages, { newest, page: asked }).catch(() => {});
 						return;
 					}
 					case 'message': {
@@ -340,7 +357,7 @@ export function openRoom(params: {
 							room.loginStatus === 'LoggedOut' &&
 							session &&
 							frame.id === session.id &&
-							frame.address === address
+							frame.address === address?.toLowerCase()
 						) {
 							ctx.set({
 								...room,
@@ -386,6 +403,36 @@ export function openRoom(params: {
 						return;
 					}
 				}
+			}
+
+			/** the resolver advanced: the messages shown with a `pending` sender handle are checked again */
+			async function recheckHandles() {
+				const run = generation;
+				const waiting = [...shown.values()].filter((m) => m.senderHandleStatus === 'pending');
+				if (waiting.length === 0) return;
+				const results = await Promise.allSettled(
+					waiting.map((m) =>
+						checkSenderHandle(
+							{
+								domain,
+								namespace: roomName,
+								sender: m.from as `0x${string}`,
+								senderHandle: m.handle,
+								serverTimestamp: m.timestamp ?? 0
+							},
+							params.handles
+						)
+					)
+				);
+				if (run !== generation || !ctx.active) return;
+				results.forEach((result, i) => {
+					const seq = waiting[i].seq;
+					const known = seq !== undefined ? shown.get(seq) : undefined;
+					if (result.status === 'fulfilled' && known && seq !== undefined) {
+						shown.set(seq, { ...known, senderHandleStatus: result.value });
+					}
+				});
+				publish();
 			}
 
 			/** our message `messageID` refused: composed again once under the server's time when `stale`, else failed */
@@ -472,6 +519,7 @@ export function openRoom(params: {
 			/** compose (sign) and send `content` under `messageID`; `replacing` the pending message it composes again */
 			async function resend(composed: RoomMessageToSend, messageID: string, replacing?: string) {
 				if (!account) return;
+				const run = generation;
 				const { signature: _, ...unsigned } = composed;
 				const message = { ...unsigned, messageID };
 				const signed = {
@@ -479,6 +527,10 @@ export function openRoom(params: {
 					signature: await signRoomMessage(message, account.keySet.signing.privateKey)
 				};
 				if (!ctx.active) return;
+				if (run !== generation) {
+					// the socket was lost while signing: never sent on the next one (it is failed already)
+					return;
+				}
 				if (replacing) {
 					pending = pending.map((p) => (p.messageID === replacing ? { ...p, messageID } : p));
 				}
@@ -528,8 +580,10 @@ export function openRoom(params: {
 
 			const run = { login, logout, send, loadOlder, forceClose: () => websocket?.close() };
 			current = run;
+			const stopAdvance = params.handles?.onAdvance?.(() => void recheckHandles().catch(() => {}));
 			connect();
 			return () => {
+				stopAdvance?.();
 				if (reconnectTimer) clearTimeout(reconnectTimer);
 				const ws = websocket;
 				detach();

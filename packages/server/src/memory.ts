@@ -1,8 +1,7 @@
 // Rooms and rate limiters held in the server's own memory, for the platforms that
 // run as one long-lived process (nodejs, bun): what a Durable Object gives
-// cf-worker, a Map gives them. Nothing survives a restart but the database: a
-// room's recent history lives here, its stored messages live in the database
-// only for direct messages.
+// cf-worker, a Map gives them. Nothing survives a restart but the database,
+// where a room's history is kept (ADR-0009, `SQLRoomHistory`).
 import type {RemoteSQL} from 'remote-sql';
 import type {Env} from './env.js';
 import {RateLimiter} from './RateLimiter.js';
@@ -239,7 +238,7 @@ const LIMITER_SWEEP_INTERVAL_MS = 1000;
  * The rooms and rate limiters of one process, one per name, created on first
  * use. Room names are free-form, so the number of rooms is bounded by
  * `maxRooms`: past it, the room with no socket that was used least recently is
- * dropped (its in-memory history with it).
+ * dropped (its sessions only: its history is in the SQL database).
  *
  * A rate limiter (one per IP) is dropped once it is idle (`isIdleAt`: its
  * limit has caught up with the clock, so a new one would answer the same), by a

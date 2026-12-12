@@ -31,6 +31,7 @@ import {
 	ServerObjectInbox,
 } from '../src/stores/index.js';
 import {isLiveSocket, LIVENESS_MS} from '../src/stores/inbox.js';
+import {ServerObjectRoomSQL} from '../src/worker.js';
 import type {CloudflareWorkerEnv} from '../src/env.js';
 
 const DOMAIN = 'objects.test';
@@ -714,6 +715,95 @@ describe('the public room', () => {
 		expect(page?.type === 'history' && page.messages.map((m) => [m.seq, m.content])).toEqual([[1, 'kept in the room']]);
 		writer.ws.close(1000, 'done');
 		reader.ws.close(1000, 'done');
+	});
+});
+
+describe('a gated room (ADR-0009)', () => {
+	// a conquest-sized authorization: chain, contract, a selector, a faction word, (address), (handle), the result
+	const authorization = `999:0x${'22'.repeat(20)}:0x12345678${'00'.repeat(31)}07${'00'.repeat(12)}(address)(handle):0x${'00'.repeat(31)}01`;
+	const room = `@gated.${DOMAIN}!${authorization}`;
+	const HANDLE = 'ab'.repeat(32);
+
+	async function openGated() {
+		const response = await SELF.fetch(`https://missiv.test/api/public/room/${encodeURIComponent(room)}/ws`, {
+			headers: {Upgrade: 'websocket'},
+		});
+		expect(response.status).toBe(101);
+		const ws = response.webSocket!;
+		const frames: RoomServerFrame[] = [];
+		ws.addEventListener('message', (event) => frames.push(JSON.parse(event.data as string)));
+		ws.accept();
+		const until = async (test: () => boolean) => {
+			for (let i = 0; i < 200 && !test(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(test()).toBe(true);
+		};
+		return {ws, frames, until};
+	}
+
+	it('holds a socket of a long gated room name (the attachment keeps the session only), and refuses a login it cannot check', async () => {
+		const socket = await openGated();
+		await socket.until(() => socket.frames.some((f) => f.type === 'challenge'));
+		// nothing else before an admission
+		expect(socket.frames.map((f) => f.type)).toEqual(['challenge']);
+		const challenge = socket.frames.find((f) => f.type === 'challenge');
+		const keySet = deriveKeySet(`0x${'6b'.repeat(32)}`);
+		const publicKeySet = {
+			signing: {publicKey: keySet.signing.publicKey},
+			encryption: {publicKey: keySet.encryption.publicKey},
+		};
+		const user = address();
+		await createCloudflareStores(cfEnv, new Map()).keys.register(user, await keySetRef(publicKeySet), Date.now(), {
+			type: 'register',
+			domain: `gated.${DOMAIN}`,
+			appOrigin: `https://gated.${DOMAIN}`,
+			address: user,
+			keySet: publicKeySet,
+			ownershipSignature: SIGNATURE,
+		});
+		const signature = await signRequest(
+			{
+				serverOrigin: 'https://missiv.test',
+				method: 'GET',
+				path: new URL(`https://missiv.test/api/public/room/${encodeURIComponent(room)}/ws`).pathname,
+				body: challenge?.type === 'challenge' ? challenge.challenge : '',
+			},
+			keySet.signing.privateKey,
+		);
+		socket.ws.send(JSON.stringify({type: 'login', address: user, handle: HANDLE, signature}));
+		// chain 999 is not configured: no verdict, so no admission
+		await socket.until(() => socket.frames.some((f) => f.type === 'error'));
+		expect(socket.frames.find((f) => f.type === 'error')).toMatchObject({code: 'unavailable'});
+		socket.ws.close(1000, 'done');
+	});
+
+	it('restores the room and its sessions in a fresh instance, whose alarm demotes a member the contract stopped admitting', async () => {
+		const socket = await openGated();
+		await socket.until(() => socket.frames.some((f) => f.type === 'challenge'));
+		const stub = cfEnv.ROOMS.get(cfEnv.ROOMS.idFromName(room));
+		const member = address();
+		await runInDurableObject(stub, async (instance: ServerObjectRoomSQL, state) => {
+			// an admitted member, as a login would have left it (the chain of this test is not configured)
+			const [ws] = state.getWebSockets();
+			const session = (instance as any).sessions.get(ws);
+			Object.assign(session, {address: member, handle: HANDLE, authorized: true, admittedAt: Date.now() - 120_000});
+			(instance as any).persist(ws, session);
+			// what the runtime does after an eviction: a new instance, from the attachments and the room's own storage
+			const awoken = new ServerObjectRoomSQL(state, cfEnv) as any;
+			expect(awoken.identifier?.name).toBe(room);
+			const restored = awoken.sessions.get(ws);
+			expect(restored).toMatchObject({
+				address: member,
+				handle: HANDLE,
+				authorized: true,
+				authorization,
+				domain: `gated.${DOMAIN}`,
+			});
+			awoken.admission = async () => 'refused';
+			await awoken.alarm();
+		});
+		await socket.until(() => socket.frames.some((f) => f.type === 'quit'));
+		expect(socket.frames.find((f) => f.type === 'error')).toMatchObject({code: 'forbidden'});
+		socket.ws.close(1000, 'done');
 	});
 });
 

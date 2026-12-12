@@ -15,6 +15,7 @@ import {
 	ServerObject,
 	type KeyDirectoryCache,
 	type RoomHistory,
+	type RoomIdentifier,
 } from '@missiv/server';
 import {upgradeWebSocket} from 'hono/cloudflare-workers';
 import {HEARTBEAT_PING, HEARTBEAT_PONG} from '@missiv/common';
@@ -124,6 +125,23 @@ export class ServerObjectRoomSQL extends Room<CloudflareWorkerEnv> {
 
 	getRoomHistory(): RoomHistory {
 		return this.history;
+	}
+
+	/** the room's identity, once, in its own SQLite (a socket's attachment is capped at 2 KiB) */
+	rememberIdentifier(identifier: RoomIdentifier) {
+		this.state.storage.sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+		this.state.storage.sql.exec(
+			`INSERT OR REPLACE INTO meta (key, value) VALUES ('identifier', ?)`,
+			JSON.stringify(identifier),
+		);
+	}
+
+	recallIdentifier(): RoomIdentifier | undefined {
+		this.state.storage.sql.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+		const row = this.state.storage.sql
+			.exec<{value: string}>(`SELECT value FROM meta WHERE key = 'identifier'`)
+			.toArray()[0];
+		return row ? (JSON.parse(row.value) as RoomIdentifier) : undefined;
 	}
 
 	scheduleSweep(at: number | undefined) {

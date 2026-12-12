@@ -668,7 +668,10 @@ const openedRoomCache = new Map<string, OpenedRoomMessage>();
  * Check one room message: the sender's key set, fetched by `senderKeyRef`
  * through `getKeySet` (current or replaced), against its keyRef and the
  * sender's ownership proof (on the app's identity chain with `identity`); the
- * signature against its signing key; its domain the room's. One that fails is
+ * signature against its signing key; its domain the room's, and its room
+ * `expected.room` when given (the room the reader is in: a message the server
+ * moved in from another room verifies there, so the room must be checked
+ * here). One that fails is
  * `unverified`, never thrown (a key set a contract account no longer accepts
  * included: rooms carry no "revoked since" marker). A `getKeySet` that throws,
  * an unreadable chain or a resolver that throws is no verdict: thrown.
@@ -677,8 +680,13 @@ export async function openRoomMessage(
 	message: RoomMessage,
 	keySets: KeySetSource,
 	identity?: IdentityOptions,
-	handles?: HandleResolver
+	handles?: HandleResolver,
+	expected?: { room: string }
 ): Promise<OpenedRoomMessage> {
+	if (expected && message.room !== expected.room) {
+		const { content: _, ...rest } = message;
+		return { ...rest, error: { code: 'unverified', message: 'this message is from another room' } };
+	}
 	const cacheID = JSON.stringify([
 		message.domain,
 		message.room,

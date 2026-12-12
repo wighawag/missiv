@@ -627,20 +627,37 @@ describe('room', () => {
 			);
 			await history.append(room, {...message, signature}, 1000 + i, 0);
 		}
+		// one signed for another room, moved in by the server
+		const moved = {
+			domain: DOMAIN,
+			room: `@${DOMAIN}!elsewhere`,
+			messageID: newULID(),
+			sender: A.address,
+			senderHandle: '',
+			senderKeyRef: keyRef,
+			content: 'moved',
+		};
+		await history.append(
+			room,
+			{...moved, signature: await signRoomMessage(moved, A.keySet.signing.privateKey)},
+			2000,
+			0,
+		);
 		const {createWebSocket} = inProcessSockets();
 		const store = roomOf(B, createWebSocket);
 		const stop = hold(store);
 		const newest = await until(store, (r) => r.step === 'Connected' && r.messages.length === 50);
-		expect(
-			newest.step === 'Connected' && [newest.hasOlder, newest.messages[0].content, newest.messages[49].content],
-		).toEqual([true, 'm11', 'm60']);
+		if (newest.step !== 'Connected') throw new Error('unreachable');
+		expect([newest.hasOlder, newest.messages[0].content, newest.messages[48].content]).toEqual([true, 'm12', 'm60']);
+		// the message from another room is shown unverified, whatever its signature
+		expect(newest.messages[49].error?.code).toBe('unverified');
 		store.loadOlder();
-		const all = await until(store, (r) => r.step === 'Connected' && r.messages.length === 60);
+		const all = await until(store, (r) => r.step === 'Connected' && r.messages.length === 61);
 		if (all.step !== 'Connected') throw new Error('unreachable');
 		expect(all.hasOlder).toBe(false);
-		expect(all.messages.map((m) => m.seq)).toEqual(Array.from({length: 60}, (_, i) => i + 1));
+		expect(all.messages.map((m) => m.seq)).toEqual(Array.from({length: 61}, (_, i) => i + 1));
 		expect(all.messages[2].error?.code).toBe('unverified');
-		expect(all.messages.filter((m) => m.error)).toHaveLength(1);
+		expect(all.messages.filter((m) => m.error)).toHaveLength(2);
 		stop();
 	});
 
@@ -690,8 +707,8 @@ describe('room', () => {
 		const stop = hold(room);
 		await until(room, (r) => r.step === 'Connected' && r.loginStatus === 'LoggedIn');
 		await wait(5);
-		await room.sendMessage('one');
-		await room.sendMessage('two'); // within the limiter's cooldown
+		// both signed at once, so the second reaches the room within the limiter's cooldown
+		await Promise.all([room.sendMessage('one'), room.sendMessage('two')]);
 		const state = await until(room, (r) => r.step === 'Connected' && r.messages.every((m) => !m.pending));
 		if (state.step !== 'Connected') throw new Error('unreachable');
 		expect(state.messages.map((m) => [m.content, m.failed?.code])).toEqual([

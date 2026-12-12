@@ -20,6 +20,17 @@
 //   `quit` sent to it, then to the others): to come back it logs in again,
 //   which checks the contract again.
 // - A logout in a gated room ends the session's reading too.
+// - An admission the chain could not renew is tried again after
+//   `min(TTL, 60 s)` (`admissionRetryAt`), never in a loop; a re-check that
+//   comes back after the session changed member is dropped.
+// - One `history` frame at a time per session (another, while one is read, is
+//   refused `rate_limited`): it is not charged to the per-IP limiter.
+// - A socket's attachment holds the session's own fields only (Cloudflare caps
+//   it at 2 KiB); the room's identity is kept once by the platform
+//   (`rememberIdentifier` / `recallIdentifier`), and each restored session's
+//   room fields are rebuilt from it.
+// - The server's timestamp never goes back within a room: the first message
+//   after a start or a wake seeds it from the newest stored one.
 import {AbstractServerObject, ServerObject, ServerObjectId} from './types.js';
 import {SQLKeyDirectory} from './stores/sql/KeyDirectory.js';
 import {RateLimiterClient} from './RateLimiter.js';
@@ -31,8 +42,10 @@ import {
 	MESSAGE_ID_WINDOW_MS,
 	ROOM_JOIN_PAGE,
 	RoomClientFrameSchema,
+	RoomNameSchema,
 	ulidTime,
 	verifyRoomMessage,
+	type RoomMessage,
 	type RoomMessageToSend,
 	type RoomServerFrame,
 } from '@missiv/common';
@@ -65,12 +78,25 @@ export type Session = {
 	keyRef?: `0x${string}`;
 	/** when the contract last admitted it (ms) */
 	admittedAt?: number;
+	/** the chain could not renew the admission: tried again from this time (ms) */
+	admissionRetryAt?: number;
+	/** a `history` frame of this session is being answered (in memory only) */
+	readingHistory?: boolean;
 };
 
-/** What a socket carries through hibernation: the session, without its rate limiter, and the room it is in. */
-type HibernatedData = Omit<Session, 'limiter' | 'quit'> & {
-	limiterId?: string;
-	identifier?: Room<Env>['identifier'];
+/** What a socket carries through hibernation: the session's own fields (the room's are rebuilt from its identity). */
+type HibernatedData = Pick<
+	Session,
+	'id' | 'challenge' | 'authorized' | 'address' | 'handle' | 'publicKey' | 'keyRef' | 'admittedAt' | 'admissionRetryAt'
+> & {limiterId?: string};
+
+/** A room's identity: its name, domain, authorization, the server's origin and the path a login signs. */
+export type RoomIdentifier = {
+	name: string;
+	domain: string;
+	authorization: string | undefined;
+	serverOrigin: string;
+	path: string;
 };
 
 /** A room's settings, from the deployment's environment (ADR-0009). */
@@ -121,9 +147,7 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 
 	dbStorage!: SQLKeyDirectory; // set in instantiate
 	env: CustomEnv;
-	identifier:
-		| {name: string; domain: string; authorization: string | undefined; serverOrigin: string; path: string}
-		| undefined;
+	identifier: RoomIdentifier | undefined;
 
 	abstract getDB(env: Env): RemoteSQL;
 	abstract getRateLimiter(env: Env, idOrName: ServerObjectId | string): ServerObject;
@@ -131,6 +155,12 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 	abstract getRoomHistory(): RoomHistory;
 	/** run `sweepAdmissions` at `at` (ms), replacing any earlier plan; none when undefined */
 	abstract scheduleSweep(at: number | undefined): void;
+	/** keep the room's identity where a wake finds it (a platform that hibernates); nothing by default */
+	rememberIdentifier(_identifier: RoomIdentifier): void {}
+	/** the room's identity kept by `rememberIdentifier`, if any */
+	recallIdentifier(): RoomIdentifier | undefined {
+		return undefined;
+	}
 
 	constructor(env: CustomEnv) {
 		super();
@@ -142,26 +172,33 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		const db = this.getDB(this.env);
 		this.dbStorage = new SQLKeyDirectory(db);
 
+		// the room's identity, as kept before an eviction (an alarm after one has no request)
+		this.identifier ??= this.recallIdentifier();
+		const room = this.identifier;
 		this.getWebSockets().forEach((webSocket) => {
 			// The constructor may have been called when waking up from hibernation, so the
 			// sessions come back from their sockets' attachments (Cloudflare; a process does
 			// not hibernate and has none).
 			const hibernated = this.retrieveSocketData(webSocket) as HibernatedData | undefined;
-			if (!hibernated || !hibernated.id) {
+			if (!hibernated || !hibernated.id || !room) {
 				return;
 			}
-			const {limiterId, identifier, ...session} = hibernated;
+			const {limiterId, ...session} = hibernated;
 			const limiter = limiterId
 				? new RateLimiterClient(
 						() => this.getRateLimiter(this.env, limiterId),
 						(err: any) => webSocket.close(1011, err.stack),
 					)
 				: undefined;
-			this.sessions.set(webSocket, {...session, limiter});
-			if (identifier && !this.identifier) {
-				// the room, from a socket of it (an alarm after an eviction has no request)
-				this.identifier = identifier;
-			}
+			this.sessions.set(webSocket, {
+				...session,
+				authorized: !!session.authorized,
+				domain: room.domain,
+				authorization: room.authorization,
+				serverOrigin: room.serverOrigin,
+				path: room.path,
+				limiter,
+			});
 		});
 	}
 
@@ -173,10 +210,11 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 	prepareConnection(request: Request): Response | undefined {
 		const name = decodeURIComponent(request.url.split('/').slice(-2)[0]);
 		if (!this.identifier) {
-			if (!name.startsWith('@')) {
-				return new Response(`Invalid Room Name: ${name} (needs to start with "@")`, {status: 400});
+			const parts = name.slice(1).split('!');
+			if (!RoomNameSchema.safeParse(name).success || parts.length > 2 || parts.some((part) => part === '')) {
+				return new Response(`Invalid Room Name: ${name} (@<domain> or @<domain>!<authorization>)`, {status: 400});
 			}
-			const [domain, authorization] = name.slice(1).split('!');
+			const [domain, authorization] = parts;
 			const url = new URL(request.url);
 			// the host the client addressed: an upgrade's URL may be rebuilt on a default
 			// host by the platform (node-ws does), its Host header is not
@@ -188,6 +226,7 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 				serverOrigin: this.env.SERVER_ORIGIN || `${url.protocol}//${host}`,
 				path: url.pathname,
 			};
+			this.rememberIdentifier(this.identifier);
 		} else if (this.identifier.name !== name) {
 			return new Response(`Room name mismatch: ${this.identifier.name} !== ${name}`, {status: 400});
 		}
@@ -227,25 +266,22 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		ws.send(JSON.stringify(frame));
 	}
 
-	/** what a socket's attachment keeps of its session (and the room, for an alarm after an eviction) */
+	/** what a socket's attachment keeps of its session: its own fields only (the room's identity is kept once) */
 	private persist(ws: WebSocket, session: Session, limiterId?: string) {
 		// every field named, an absent one as undefined: an attachment is merged, not replaced
-		this.saveSocketData(ws, {
-			serverOrigin: session.serverOrigin,
-			path: session.path,
+		const data: HibernatedData = {
 			id: session.id,
 			challenge: session.challenge,
-			domain: session.domain,
-			authorization: session.authorization,
 			authorized: session.authorized,
 			address: session.address,
 			handle: session.handle,
 			publicKey: session.publicKey,
 			keyRef: session.keyRef,
 			admittedAt: session.admittedAt,
+			admissionRetryAt: session.admissionRetryAt,
 			...(limiterId !== undefined ? {limiterId} : {}),
-			identifier: this.identifier,
-		});
+		};
+		this.saveSocketData(ws, data);
 	}
 
 	async webSocketOpen(ws: WebSocket, metadata: {ip?: string}) {
@@ -388,8 +424,18 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			this.send(ws, {type: 'error', error: 'Not authorized in this room', code: 'forbidden'});
 			return;
 		}
+		if (session.readingHistory) {
+			this.send(ws, {type: 'error', error: 'one history page at a time', code: 'rate_limited'});
+			return;
+		}
+		session.readingHistory = true;
 		const limit = Math.min(frame.limit ?? MAX_ROOM_HISTORY_PAGE, MAX_ROOM_HISTORY_PAGE);
-		const page = await this.getRoomHistory().page(this.identifier!.name, {before: frame.before, limit});
+		let page: {messages: RoomMessage[]; hasMore: boolean};
+		try {
+			page = await this.getRoomHistory().page(this.identifier!.name, {before: frame.before, limit});
+		} finally {
+			session.readingHistory = false;
+		}
 		this.send(ws, {
 			type: 'history',
 			messages: page.messages,
@@ -451,7 +497,11 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 			refuse('forbidden', "the message's signature does not verify against its sender's key set");
 			return;
 		}
-		// the server's time, never going back within this room
+		// the server's time, never going back within this room (seeded from the newest stored after a start or a wake)
+		if (this.lastTimestamp === 0) {
+			const newest = await this.getRoomHistory().page(room.name, {limit: 1});
+			this.lastTimestamp = Math.max(this.lastTimestamp, newest.messages[0]?.serverTimestamp ?? 0);
+		}
 		const timestamp = Math.max(now, this.lastTimestamp + 1);
 		this.lastTimestamp = timestamp;
 		const result = await this.getRoomHistory().append(room.name, message, timestamp, config.historyLimit);
@@ -539,6 +589,7 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		if (session.authorization) {
 			session.authorized = true;
 			session.admittedAt = Date.now();
+			delete session.admissionRetryAt;
 		}
 		this.persist(ws, session);
 
@@ -571,34 +622,50 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		delete session.publicKey;
 		delete session.keyRef;
 		delete session.admittedAt;
+		delete session.admissionRetryAt;
 		session.authorized = false;
 		this.persist(ws, session);
 		this.broadcast(quit, ws);
 		this.planSweep();
 	}
 
+	/** when a session's admission is due again: its TTL past, or (the chain unavailable) its retry time */
+	private admissionDue(session: Session): number {
+		return Math.max((session.admittedAt ?? 0) + this.config().admissionTTLMs, session.admissionRetryAt ?? 0);
+	}
+
 	/**
-	 * In a gated room, a logged-in member's admission, renewed when older than
-	 * the TTL: true while it holds (or the chain cannot say), false once the
-	 * contract refused it, the session then demoted (logged out, told `forbidden`).
+	 * In a gated room, a logged-in member's admission, renewed when due (its TTL
+	 * past): true while it holds (or the chain cannot say: tried again after
+	 * `min(TTL, 60 s)`), false once the contract refused it, the session then
+	 * demoted (logged out, told `forbidden`). A verdict that comes back after the
+	 * session changed member (a logout, another login) is dropped.
 	 */
 	async ensureAdmitted(ws: WebSocket, session: Session, now: number = Date.now()): Promise<boolean> {
 		if (!session.authorization || !session.address) {
 			return true;
 		}
-		if (session.admittedAt !== undefined && now - session.admittedAt < this.config().admissionTTLMs) {
+		if (now < this.admissionDue(session)) {
 			return true;
 		}
-		const admission = await this.admission(session.authorization, session.address, session.handle ?? '');
+		const asked = {address: session.address, handle: session.handle ?? ''};
+		const admission = await this.admission(session.authorization, asked.address, asked.handle);
+		if (session.address !== asked.address || (session.handle ?? '') !== asked.handle || !session.authorized) {
+			// the session is another member now (or none): this verdict is not about it
+			return true;
+		}
 		if (admission === 'admitted') {
 			session.admittedAt = Date.now();
+			delete session.admissionRetryAt;
 			this.persist(ws, session);
 			return true;
 		}
 		if (admission === 'unavailable') {
 			console.error(
-				`room ${this.identifier?.name}: admission of ${session.address} not renewed, the chain is unavailable`,
+				`room ${this.identifier?.name}: admission of ${asked.address} not renewed, the chain is unavailable`,
 			);
+			session.admissionRetryAt = Date.now() + Math.min(this.config().admissionTTLMs, 60_000);
+			this.persist(ws, session);
 			return true;
 		}
 		this.send(ws, {type: 'error', error: 'no longer admitted to this room', code: 'forbidden'});
@@ -606,34 +673,29 @@ export abstract class Room<CustomEnv extends Env> extends AbstractServerObject {
 		return false;
 	}
 
-	/** Renew every stale admission of the room (the sweep for sessions that only read), then plan the next sweep. */
+	/** Renew every admission of the room that is due (the sweep for sessions that only read), then plan the next sweep. */
 	async sweepAdmissions(now: number = Date.now()): Promise<void> {
-		const ttl = this.config().admissionTTLMs;
 		const due = [...this.sessions].filter(
 			([, session]) =>
-				session.authorization &&
-				session.address &&
-				session.authorized &&
-				(session.admittedAt === undefined || now - session.admittedAt >= ttl),
+				session.authorization && session.address && session.authorized && now >= this.admissionDue(session),
 		);
 		await Promise.all(due.map(([ws, session]) => this.ensureAdmitted(ws, session, now)));
 		this.planSweep();
 	}
 
-	/** The next sweep: when the oldest admission of the room expires; none without one. */
+	/** The next sweep: when the soonest admission of the room is due, at least a second away; none without one. */
 	planSweep() {
 		if (!this.identifier?.authorization) {
 			return;
 		}
-		const ttl = this.config().admissionTTLMs;
 		let next: number | undefined;
 		for (const session of this.sessions.values()) {
 			if (session.address && session.authorized) {
-				const due = (session.admittedAt ?? 0) + ttl;
+				const due = this.admissionDue(session);
 				next = next === undefined ? due : Math.min(next, due);
 			}
 		}
-		this.scheduleSweep(next);
+		this.scheduleSweep(next === undefined ? undefined : Math.max(next, Date.now() + 1000));
 	}
 
 	/**

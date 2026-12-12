@@ -241,6 +241,17 @@ describe('history', () => {
 		]);
 	});
 
+	it('answers one history frame at a time per session', async () => {
+		const {room} = createRoom(h, `@${DOMAIN}`);
+		const ws = await connect(room);
+		await Promise.all([
+			room.webSocketMessage(ws, JSON.stringify({type: 'history'})),
+			room.webSocketMessage(ws, JSON.stringify({type: 'history'})),
+		]);
+		expect(errors(ws)).toEqual(['rate_limited']);
+		expect(ws.frames().filter((f) => f.type === 'history')).toHaveLength(2); // the newest page on opening, then one
+	});
+
 	it('keeps ROOM_HISTORY_LIMIT messages per room', async () => {
 		const {room} = createRoom(h, `@${DOMAIN}`, {ROOM_HISTORY_LIMIT: '3'});
 		const ws = await connect(room);
@@ -333,10 +344,14 @@ describe('a gated room with handles (ADR-0009)', () => {
 		await room.sweepAdmissions(Date.now() + 1_000);
 		expect(chain.state.calls).toBe(calls);
 
-		// past it, the chain down: kept
+		// past it, the chain down: kept, and tried again in a minute, not in a loop
 		chain.state.down = true;
 		await room.sweepAdmissions(Date.now() + 61_000);
 		expect(errors(ws)).toEqual([]);
+		expect(sweeps.at(-1)).toBeGreaterThan(Date.now() + 50_000);
+		const whileDown = chain.state.calls;
+		await room.sweepAdmissions(Date.now() + 30_000);
+		expect(chain.state.calls).toBe(whileDown);
 		chain.state.down = false;
 
 		// past it, refused: logged out, told, and the others see it quit
@@ -349,6 +364,27 @@ describe('a gated room with handles (ADR-0009)', () => {
 		expect(contents(ws)).not.toContain('after');
 		await send(room, ws, await roomMessage(room, A, 'still?', {handle: EMPIRE}));
 		expect(errors(ws)).toEqual(['forbidden', 'unauthenticated']);
+	});
+
+	it('drops a verdict that comes back after the session became another member', async () => {
+		chain.state.admits = () => true;
+		const {room} = createRoom(h, name, env());
+		const ws = await connect(room);
+		await login(room, ws, A, {handle: EMPIRE});
+		let answer!: (verdict: string) => void;
+		room.admission = () => new Promise((resolve) => (answer = resolve));
+		const [session] = [...room.sessions.values()];
+		const sweep = room.ensureAdmitted(ws, session, Date.now() + 61_000);
+		// meanwhile it logs out and in as its other empire
+		room.admission = async () => 'admitted';
+		await room.webSocketMessage(ws, JSON.stringify({type: 'logout'}));
+		await tick();
+		await login(room, ws, A, {handle: OTHER_EMPIRE});
+		answer('refused');
+		expect(await sweep).toBe(true);
+		expect(errors(ws)).toEqual([]);
+		expect(session.handle).toBe(OTHER_EMPIRE);
+		expect(session.authorized).toBe(true);
 	});
 
 	it('checks a stale admission again before a send', async () => {
@@ -425,6 +461,17 @@ describe('a contract account (identity chain, ADR-0007)', () => {
 });
 
 describe('in-process rooms (createInProcessRooms)', () => {
+	it('refuses a room name with an empty or a second authorization', async () => {
+		const rooms = createInProcessRooms({getDB: () => h.db});
+		for (const name of [`@${DOMAIN}!`, `@${DOMAIN}!a!b`, '@', `@${DOMAIN} x`]) {
+			const room = rooms.getRoom({}, name);
+			const refused = room.prepareConnection(
+				new Request(`http://localhost/api/public/room/${encodeURIComponent(name)}/ws`),
+			);
+			expect(refused?.status).toBe(400);
+		}
+	});
+
 	it('one room per name, its history in the SQL database: another process finds it', async () => {
 		const rooms = createInProcessRooms({getDB: () => h.db});
 		const room = rooms.getRoom({}, `@${DOMAIN}`);

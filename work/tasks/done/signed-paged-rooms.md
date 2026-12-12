@@ -27,4 +27,9 @@ Recorded at the choice sites (`packages/server/src/Room.ts` header, `platforms/c
 - `history` frames are not charged to the per-IP rate limiter.
 - The contract's verdict is tri-state: another result or a revert refuses; an unreachable or unconfigured chain is unavailable (refused at login, kept at a re-check).
 - A demoted session is logged out; a logout in a gated room ends its reading too.
+- An admission the chain could not renew is tried again after `min(TTL, 60 s)`, never in a loop; a verdict that comes back after the session became another member is dropped (review).
+- One `history` frame at a time per session (review).
+- A socket's attachment holds the session's own fields only (Cloudflare's 2 KiB cap); the room's identity is kept once in the room object's SQLite (review).
+- A reader checks the room a message was signed for (a server could move a signed message between rooms): `openRoomMessage`'s `expected.room` (review).
+- A room name with an empty or a second authorization is refused.
 - A room message carries no "revoked since" marker: a key set a contract account no longer accepts reads `unverified`. A handle resolver is asked with the room's name as the scope's `namespace`.

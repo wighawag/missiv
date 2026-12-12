@@ -64,7 +64,7 @@ export {
 export {answerSync, checkInboxUpgrade, inboxWelcomeFrame, type SyncStores} from './api/inbox/index.js';
 export {inboxTransportsFromEnv, requireInboxTransport, type InboxTransports} from './transports.js';
 export {signSessionToken, verifySessionToken, type SessionClaims} from './session.js';
-export {Room, roomConfigFromEnv, type Admission, type RoomConfig, type Session} from './Room.js';
+export {Room, roomConfigFromEnv, type Admission, type RoomConfig, type RoomIdentifier, type Session} from './Room.js';
 export {
 	SQLRoomHistory,
 	formatRoomMessage,
