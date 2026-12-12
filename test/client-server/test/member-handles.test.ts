@@ -13,6 +13,7 @@ import {
 	openConversationList,
 	openMessage,
 	openOneConversation,
+	handleTimeline,
 	type Account,
 	type HandleResolver,
 } from '@missiv/client';
@@ -209,6 +210,18 @@ describe("the app's handle resolver", () => {
 		expect((await read(B, storedFromC, handles)).handle).toBe('held');
 		// the transfer started a new thread: C's and A's are two conversations with empire x
 		expect(fromC.message.conversationID).not.toBe(before.message.conversationID);
+		// B's view of empire x: both threads merged, the transfer marked where it happened
+		const timeline = handleTimeline({
+			handle: 'x',
+			threads: [
+				{account: A.address, messages: await h.messages(B, before.message.conversationID)},
+				{account: C.address, messages: await h.messages(B, fromC.message.conversationID)},
+			],
+			holdings: await handles.holdings('x', {domain: DOMAIN, namespace: NAMESPACE}),
+		});
+		expect(
+			timeline.map((entry) => (entry.type === 'message' ? entry.message.content : `${entry.from} -> ${entry.to}`)),
+		).toEqual(['as x', `${A.address} -> ${C.address}`, 'x is not mine any more', 'x is mine now']);
 	});
 });
 

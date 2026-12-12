@@ -122,11 +122,15 @@ function formatMessage(row: MessageRow): Message {
  * the row's `lastSeq` (idempotent and monotonic, ADR-0006). An update can only
  * promote the status to accepted (the sender's own message) and only raise
  * `lastReadSeq`; the recipient's update carries `unaccepted` and 0, so it moves
- * neither (a message between two handles of one account carries `accepted`
- * for the recipient's row, never a request, and 0).
+ * neither. A message between two handles of one account carries `accepted`
+ * and 0 for the recipient's row: never a request, but it promotes only an
+ * unaccepted row, so a rejection of one's own other handle stays (the
+ * sender's own update, read up to its seq, promotes any status).
  */
 const INBOX_UPSERT = `ON CONFLICT (user, handle, domain, namespace, conversationID) DO UPDATE SET
-	status = CASE WHEN excluded.status = ${InboxStatus.Accepted} THEN ${InboxStatus.Accepted} ELSE Inbox.status END,
+	status = CASE WHEN excluded.status = ${InboxStatus.Accepted}
+		AND (excluded.lastReadSeq > 0 OR Inbox.status = ${InboxStatus.Unaccepted})
+		THEN ${InboxStatus.Accepted} ELSE Inbox.status END,
 	lastSeq = excluded.lastSeq,
 	lastReadSeq = MAX(Inbox.lastReadSeq, excluded.lastReadSeq),
 	lastMessageAt = excluded.lastMessageAt,

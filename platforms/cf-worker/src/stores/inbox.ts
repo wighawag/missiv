@@ -263,7 +263,9 @@ type PropagationRow = {
 const UPSERT = `INSERT INTO inbox (handle, namespace, conversationID, status, lastSeq, lastReadSeq, lastMessageAt, version)
 	VALUES (?, ?, ?, ?, ?, ?, ?, ${NEXT_VERSION})
 	ON CONFLICT (handle, namespace, conversationID) DO UPDATE SET
-	status = CASE WHEN excluded.status = ${InboxStatus.Accepted} THEN ${InboxStatus.Accepted} ELSE inbox.status END,
+	status = CASE WHEN excluded.status = ${InboxStatus.Accepted}
+		AND (excluded.lastReadSeq > 0 OR inbox.status = ${InboxStatus.Unaccepted})
+		THEN ${InboxStatus.Accepted} ELSE inbox.status END,
 	lastSeq = excluded.lastSeq,
 	lastReadSeq = MAX(inbox.lastReadSeq, excluded.lastReadSeq),
 	lastMessageAt = excluded.lastMessageAt,
@@ -331,7 +333,12 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		this.publish(frames);
 		const block = foreign ? this.blockOf(foreign.account, foreign.handle) : undefined;
 		if (update.own && foreign && block && update.lastMessageAt >= block.timestamp) {
-			await this.changeBlocks(owner, foreign.account, () => this.deleteBlock(foreign.account, foreign.handle));
+			await this.changeBlocks(
+				owner,
+				foreign.account,
+				() => this.deleteBlock(foreign.account, foreign.handle),
+				foreign.handle,
+			);
 		}
 		return {blocked: false};
 	}
@@ -466,7 +473,12 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		if (other.account !== owner.user) {
 			this.share(conversationKeyOf(key), other);
 			if (!this.blockOf(other.account, other.handle)) {
-				await this.changeBlocks(owner, other.account, () => this.insertBlock(other.account, other.handle, now));
+				await this.changeBlocks(
+					owner,
+					other.account,
+					() => this.insertBlock(other.account, other.handle, now),
+					other.handle,
+				);
 			}
 		}
 		this.publishRow(handle, key);
@@ -480,7 +492,12 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 		}
 		const handle = target.handle ?? ACCOUNT_BLOCK;
 		if (!this.blockOf(target.account, handle)) {
-			await this.changeBlocks(owner, target.account, () => this.insertBlock(target.account, handle, now));
+			await this.changeBlocks(
+				owner,
+				target.account,
+				() => this.insertBlock(target.account, handle, now),
+				target.handle,
+			);
 		}
 	}
 
@@ -498,7 +515,12 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 			)
 			.one().n;
 		if (Number(blocked) > 0) {
-			await this.changeBlocks(owner, target.account, () => this.deleteBlock(target.account, target.handle));
+			await this.changeBlocks(
+				owner,
+				target.account,
+				() => this.deleteBlock(target.account, target.handle),
+				target.handle,
+			);
 		}
 	}
 
@@ -722,10 +744,11 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 	 * Change this user's blocks of `account` (`change`, a write of the block
 	 * list), under the next block version, then propagate the effective state
 	 * of every conversation shared with that account (each with one of its
-	 * handles) to its Conversation object, awaited, retried by alarm until each
-	 * acknowledges.
+	 * handles), or only with the member `account` as `handle` when the change is
+	 * that member's block, to its Conversation object, awaited, retried by alarm
+	 * until each acknowledges.
 	 */
-	private async changeBlocks(owner: InboxOwner, account: Address, change: () => void) {
+	private async changeBlocks(owner: InboxOwner, account: Address, change: () => void, handle?: string) {
 		change();
 		const version = this.blockVersion() + 1;
 		this.sql.exec(
@@ -737,7 +760,12 @@ export class ServerObjectInbox extends DurableObject<CloudflareWorkerEnv> {
 				namespace: string;
 				conversationID: string;
 				otherHandle: string;
-			}>(`SELECT namespace, conversationID, otherHandle FROM shared WHERE otherAccount = ?`, account)
+			}>(
+				handle === undefined
+					? `SELECT namespace, conversationID, otherHandle FROM shared WHERE otherAccount = ?`
+					: `SELECT namespace, conversationID, otherHandle FROM shared WHERE otherAccount = ? AND otherHandle = ?`,
+				...(handle === undefined ? [account] : [account, handle]),
+			)
 			.toArray();
 		const rows: PropagationRow[] = shared.map((conversation) => ({
 			namespace: conversation.namespace,

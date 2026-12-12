@@ -793,10 +793,21 @@ export function storeContract(implementation: Implementation, {describe, it, exp
 					['e1', 1, 1],
 					['e2', 1, 0],
 				]);
-				// rejecting one's own other handle moves the row and blocks nothing
+				// rejecting one's own other handle moves the row and blocks nothing; the row stays rejected
 				await stores.inbox.reject(a2, scope(a1, a2), a1, 1);
 				const again = await send(a1, a2, {content: 'still here'});
 				expect(again.result.status === 'appended' && again.result.hiddenFrom).toBeUndefined();
+				const rejected = await stores.inbox.getConversations(a, scope(a1, a2));
+				expect(rejected.map((row) => [row.handle, row.status, row.lastSeq])).toEqual([
+					['e1', 'accepted', 2],
+					['e2', 'rejected', 2],
+				]);
+				// until that handle writes itself: its own message accepts its row, as any reply does
+				await send(a2, a1, {content: 'back'});
+				expect((await stores.inbox.getConversations(a, scope(a1, a2))).map((row) => row.status)).toEqual([
+					'accepted',
+					'accepted',
+				]);
 				await expect(stores.inbox.block(a, DOMAIN, {account: a}, 1)).rejects.toThrow();
 			});
 
