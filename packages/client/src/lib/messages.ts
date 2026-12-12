@@ -452,7 +452,9 @@ export type OpenedMessage = Omit<Message, 'content'> &
 				 * account held that handle when the server stored it, by the app's handle
 				 * resolver (`HandleStatus`; `unchecked` without one). missiv never proves a
 				 * handle: show a `not-held` one as a false claim (another account's handle,
-				 * or one claimed after it passed to another account)
+				 * or one claimed after it passed to another account). `pending`: stored
+				 * after the resolver's `knownUntil`, not judged yet: keep it, and open it
+				 * again once the resolver advanced (never cached, so that is the re-check)
 				 */
 				senderHandleStatus?: HandleStatus;
 		  }

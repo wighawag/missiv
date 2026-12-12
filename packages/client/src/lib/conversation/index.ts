@@ -29,7 +29,7 @@ import {
 	verifyDomainUser,
 	type OpenedMessage
 } from '$lib/messages.js';
-import type { HandleResolver } from '$lib/handles.js';
+import { checkSenderHandle, type HandleResolver } from '$lib/handles.js';
 
 /** A message the server returned for another scope than the thread asked for: never opened. */
 function notThisConversation(message: Message): OpenedMessage {
@@ -109,7 +109,10 @@ export function openOneConversation(params: {
 	otherUser: { address: Address; handle?: string; name?: string };
 	/**
 	 * the app's truth of who holds a handle (ADR-0008): each message with a
-	 * sender handle is shown with `senderHandleStatus` (`unchecked` without one)
+	 * sender handle is shown with `senderHandleStatus` (`unchecked` without one).
+	 * A `pending` one (stored after the resolver's `knownUntil`) is checked again
+	 * at each `onAdvance` of the resolver, when it has one; without it, the app
+	 * re-opens the thread (or the message, `openMessage`) once its source advanced
 	 */
 	handles?: HandleResolver;
 	/**
@@ -440,11 +443,47 @@ export function openOneConversation(params: {
 				}
 			});
 
+			/**
+			 * The resolver advanced: the messages shown `pending` are checked again
+			 * (one pass at a time, another queued behind it when it advances meanwhile).
+			 */
+			let rechecking = false;
+			let recheckAgain = false;
+			async function recheckPending() {
+				if (rechecking) {
+					recheckAgain = true;
+					return;
+				}
+				rechecking = true;
+				try {
+					do {
+						recheckAgain = false;
+						const pending = opened.filter((m) => !m.error && m.senderHandleStatus === 'pending');
+						if (pending.length === 0) break;
+						const statuses = await Promise.all(
+							pending.map((m) => checkSenderHandle(m as Message & typeof m, params.handles))
+						);
+						if (!ctx.active) return;
+						const bySeq = new Map(pending.map((m, i) => [m.seq, statuses[i]]));
+						opened = opened.map((m) =>
+							!m.error && bySeq.has(m.seq) ? { ...m, senderHandleStatus: bySeq.get(m.seq) } : m
+						);
+						publish();
+					} while (recheckAgain);
+				} catch (err) {
+					setError('failed to check a sender handle')(err);
+				} finally {
+					rechecking = false;
+				}
+			}
+			const stopAdvance = params.handles?.onAdvance?.(() => void recheckPending());
+
 			const stopVisibility = visibility.onChange(() => markIfNeeded());
 			const run = { address, keySet, conversationID, add };
 			current = run;
 			return () => {
 				stopVisibility();
+				stopAdvance?.();
 				unsubscribe();
 				stopFetch?.();
 				if (current === run) current = undefined;

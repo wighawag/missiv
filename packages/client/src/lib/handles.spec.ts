@@ -19,7 +19,9 @@ const holdings: HandleHolding[] = [
 	{ account: Y, until: 1000 },
 	{ account: Z, from: 1000 }
 ];
-const resolver: HandleResolver = { holdings: async (handle) => (handle === 'x' ? holdings : []) };
+const resolver: HandleResolver = {
+	holdings: async (handle) => ({ holdings: handle === 'x' ? holdings : [] })
+};
 const scope = { domain: 'example.com', namespace: 'world' };
 
 describe('the holdings of a handle', () => {
@@ -54,6 +56,35 @@ describe('a sender handle', () => {
 	it("is unchecked without a resolver, and none (an account's own) is always held", async () => {
 		expect(await checkSenderHandle(message(Y, 'x', 500), undefined)).toBe('unchecked');
 		expect(await checkSenderHandle(message(Y, '', 500), undefined)).toBe('held');
+	});
+
+	it("is pending when stored after the resolver's knownUntil, and judged at or before it", async () => {
+		// the resolver has synced up to 1200
+		const lagging: HandleResolver = { holdings: async () => ({ holdings, knownUntil: 1200 }) };
+		expect(await checkSenderHandle(message(Y, 'x', 500), lagging)).toBe('held');
+		expect(await checkSenderHandle(message(Y, 'x', 1100), lagging)).toBe('not-held');
+		expect(await checkSenderHandle(message(Z, 'x', 1200), lagging)).toBe('held');
+		// after it: not judged, whoever sent it
+		expect(await checkSenderHandle(message(Z, 'x', 1201), lagging)).toBe('pending');
+		expect(await checkSenderHandle(message(Y, 'x', 5000), lagging)).toBe('pending');
+		// no handle: an account's own, never pending
+		expect(await checkSenderHandle(message(Y, '', 5000), lagging)).toBe('held');
+	});
+
+	it('is judged again once the resolver advances: a status is never cached', async () => {
+		// empire x moved from Y to Z at 2000, which the resolver has not seen yet
+		let knowledge = { holdings: [{ account: Y }] as HandleHolding[], knownUntil: 1500 };
+		const advancing: HandleResolver = { holdings: async () => knowledge };
+		const fromZ = message(Z, 'x', 2500);
+		expect(await checkSenderHandle(fromZ, advancing)).toBe('pending');
+		knowledge = {
+			holdings: [
+				{ account: Y, until: 2000 },
+				{ account: Z, from: 2000 }
+			],
+			knownUntil: 3000
+		};
+		expect(await checkSenderHandle(fromZ, advancing)).toBe('held');
 	});
 
 	it('throws when the resolver cannot answer: no verdict', async () => {
@@ -93,5 +124,30 @@ describe("a handle's timeline", () => {
 				entry.type === 'message' ? entry.message.text : `${entry.from}->${entry.to}`
 			)
 		).toEqual(['hello from Y', 'bye', `${Y}->${Z}`, 'hello from Z', 'again']);
+	});
+
+	it("marks every message after the resolver's knownUntil provisional, and draws no transfer it has not seen", () => {
+		const timeline = handleTimeline({
+			handle: 'x',
+			threads: [
+				{
+					account: Z,
+					messages: [
+						{ seq: 1, serverTimestamp: 1000, text: 'hello from Z' },
+						{ seq: 2, serverTimestamp: 1200, text: 'after knownUntil' }
+					]
+				},
+				{ account: Y, messages: [{ seq: 1, serverTimestamp: 100, text: 'hello from Y' }] }
+			],
+			holdings,
+			knownUntil: 1100
+		});
+		expect(
+			timeline.map((entry) =>
+				entry.type === 'message'
+					? `${entry.message.text}${entry.provisional ? ' (provisional)' : ''}`
+					: `${entry.from}->${entry.to}`
+			)
+		).toEqual(['hello from Y', `${Y}->${Z}`, 'hello from Z', 'after knownUntil (provisional)']);
 	});
 });

@@ -194,12 +194,15 @@ describe("the app's handle resolver", () => {
 		const fromC = await h.send({from: C, fromHandle: 'x', to: B, toHandle: 'b', content: 'x is mine now'});
 		const handles: HandleResolver = {
 			async holdings(handle) {
-				return handle === 'x'
-					? [
-							{account: A.address as Address, until: transfer},
-							{account: C.address as Address, from: transfer},
-						]
-					: [];
+				return {
+					holdings:
+						handle === 'x'
+							? [
+									{account: A.address as Address, until: transfer},
+									{account: C.address as Address, from: transfer},
+								]
+							: [],
+				};
 			},
 		};
 		const [stored] = await h.messages(B, before.message.conversationID);
@@ -217,11 +220,31 @@ describe("the app's handle resolver", () => {
 				{account: A.address, messages: await h.messages(B, before.message.conversationID)},
 				{account: C.address, messages: await h.messages(B, fromC.message.conversationID)},
 			],
-			holdings: await handles.holdings('x', {domain: DOMAIN, namespace: NAMESPACE}),
+			holdings: (await handles.holdings('x', {domain: DOMAIN, namespace: NAMESPACE})).holdings,
 		});
 		expect(
 			timeline.map((entry) => (entry.type === 'message' ? entry.message.content : `${entry.from} -> ${entry.to}`)),
 		).toEqual(['as x', `${A.address} -> ${C.address}`, 'x is not mine any more', 'x is mine now']);
+	});
+});
+
+describe('a resolver that lags (its knownUntil, task handle-resolver-known-until)', () => {
+	it('leaves a message stored after knownUntil pending, and judges it once opened again after the resolver advanced', async () => {
+		// empire x has just moved from A to C; the app's indexer has not seen it yet
+		const fromC = await h.send({from: C, fromHandle: 'x', to: B, toHandle: 'b', content: 'x is mine now'});
+		const [stored] = await h.messages(B, fromC.message.conversationID);
+		let knowledge = {holdings: [{account: A.address as Address}], knownUntil: stored.serverTimestamp - 1};
+		const handles: HandleResolver = {holdings: async () => knowledge};
+		const first = await read(B, stored, handles);
+		expect([first.content, first.handle]).toEqual(['x is mine now', 'pending']);
+		knowledge = {
+			holdings: [
+				{account: A.address as Address, until: stored.serverTimestamp - 1},
+				{account: C.address as Address, from: stored.serverTimestamp - 1},
+			] as {account: Address; from?: number; until?: number}[],
+			knownUntil: stored.serverTimestamp + 1000,
+		};
+		expect((await read(B, stored, handles)).handle).toBe('held');
 	});
 });
 
@@ -276,5 +299,53 @@ describe('the stores, one empire at a time', () => {
 			[[A1A2, 0]],
 		);
 		for (const stop of stops) stop();
+	});
+
+	it('a conversation store checks its pending messages again when the resolver advances', async () => {
+		const url = await h.listen();
+		// B's view of empire x (held by C since just now, which the resolver has not seen yet)
+		await h.send({from: C, fromHandle: 'x', to: B, toHandle: 'b', content: 'x is mine now'});
+		let knowledge: {holdings: {account: Address; from?: number; until?: number}[]; knownUntil?: number} = {
+			holdings: [{account: A.address as Address}],
+			knownUntil: 0,
+		};
+		const listeners = new Set<() => void>();
+		const handles: HandleResolver = {
+			holdings: async () => knowledge,
+			onAdvance(listener) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		};
+		const thread = openOneConversation({
+			registration: registrationOf(writable<Account>(accountOf(B)), url),
+			endpoint: url,
+			domain: DOMAIN,
+			namespace: NAMESPACE,
+			handle: 'b',
+			otherUser: {address: C.address, handle: 'x'},
+			handles,
+			retryDelayMs: 10,
+		});
+		const stop = thread.subscribe(() => {});
+		const pending = await until(thread, (c) => c.step === 'Fetched' && c.messages.length === 1);
+		expect(
+			pending.step === 'Fetched' && pending.messages[0].content !== undefined && pending.messages[0].senderHandleStatus,
+		).toBe('pending');
+		knowledge = {
+			holdings: [
+				{account: A.address as Address, until: 1},
+				{account: C.address as Address, from: 1},
+			],
+			knownUntil: Date.now() + 60_000,
+		};
+		for (const listener of listeners) listener();
+		const judged = await until(
+			thread,
+			(c) => c.step === 'Fetched' && !c.messages[0].error && c.messages[0].senderHandleStatus === 'held',
+		);
+		expect(judged.step).toBe('Fetched');
+		stop();
+		expect(listeners.size).toBe(0);
 	});
 });

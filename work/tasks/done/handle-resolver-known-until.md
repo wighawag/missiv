@@ -22,12 +22,21 @@ Optional, decide while building and record the choice: a way for the resolver to
 
 ## Acceptance criteria
 
-- [ ] `HandleResolver` answers `{holdings, knownUntil?}`; `HandleStatus` is `'held' | 'not-held' | 'pending' | 'unchecked'`.
-- [ ] A message stored after `knownUntil` is `pending`; at or before it, `held`/`not-held` exactly as today; a resolver without `knownUntil` behaves exactly as today (tests for each, in the style of `handles.spec.ts`).
-- [ ] Opening the same message again after the resolver advances returns `held` or `not-held` (a test with a resolver whose `knownUntil` moves).
-- [ ] `handleTimeline`'s behaviour around `knownUntil` is decided, tested and documented.
-- [ ] The client's README/docs and `docs/architecture.md` describe the contract; CONTEXT.md if a term changes.
-- [ ] The `dorfl.json` verify gate green (packaging, format, build, test on every package and platform it covers).
+- [x] `HandleResolver` answers `{holdings, knownUntil?}`; `HandleStatus` is `'held' | 'not-held' | 'pending' | 'unchecked'`.
+- [x] A message stored after `knownUntil` is `pending`; at or before it, `held`/`not-held` exactly as today; a resolver without `knownUntil` behaves exactly as today (tests for each, in the style of `handles.spec.ts`).
+- [x] Opening the same message again after the resolver advances returns `held` or `not-held` (a test with a resolver whose `knownUntil` moves).
+- [x] `handleTimeline`'s behaviour around `knownUntil` is decided, tested and documented.
+- [x] The client's README/docs and `docs/architecture.md` describe the contract; CONTEXT.md if a term changes.
+- [x] The `dorfl.json` verify gate green (packaging, format, build, test on every package and platform it covers).
+
+## Decisions
+
+Recorded at the choice sites (`packages/client/src/lib/handles.ts`, `conversation/index.ts`); none meets the ADR gate (easy to reverse, no users):
+
+- **`knownUntil` is inclusive**: a message stored at `knownUntil` is judged, after it is `pending`. The resolver promises its holdings are right up to that time.
+- **`handleTimeline`**: every message after `knownUntil` is `provisional` ("checking sender"); markers are drawn as the holdings date them. Cutting the current holder's open-ended holding at `knownUntil` was rejected: it would draw a transfer to nobody that never happened.
+- **Progress signal: added, optional.** `HandleResolver.onAdvance(listener)` (returns its stop); `openOneConversation` subscribes while active and checks its `pending` messages again at each call, one pass at a time. Without it, the app re-opens the thread or the message (`openMessage`) once its source advanced. The list store needs none (it shows rows, not messages).
+- **`pending` is never cached**, as no handle status is: opening a message again is the re-check, at no cost to missiv's server.
 
 ## Blocked by
 
