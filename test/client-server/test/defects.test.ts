@@ -283,6 +283,9 @@ describe('key replacement (S3-10)', () => {
 	});
 });
 
+/** the push follows the send's answer, after a read */
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe('a push on a new message (S3-2)', () => {
 	function recordingNotifier() {
 		const notified: NewMessageNotification[] = [];
@@ -295,7 +298,7 @@ describe('a push on a new message (S3-2)', () => {
 		await p.registerAll([A, B, C]);
 		const {message} = await p.send({from: A, to: B, content: 'secret words'});
 		await p.sendMessage(A, message); // a retry is not pushed again
-		await vi.waitFor(() => expect(notified).not.toHaveLength(0));
+		await wait(20);
 		expect(notified.map((n) => n.recipient)).toEqual([B.address]);
 		expect(notified.every((n) => n.sender === A.address && n.domain === DOMAIN)).toBe(true);
 		expect(notified[0].appOrigin).toBe(APP_ORIGIN);
@@ -338,6 +341,7 @@ describe('a push on a new message (S3-2)', () => {
 		const unregistered = await createUser();
 		await p.registerAll([A]);
 		await p.send({from: A, to: unregistered, content: 'hello'});
+		await wait(20);
 		expect(notified).toEqual([]);
 	});
 
@@ -347,8 +351,10 @@ describe('a push on a new message (S3-2)', () => {
 		await p.registerAll([A, B]);
 		await p.send({from: A, to: B, content: 'first'});
 		await p.reject(B, conversationIDOf([A.address, B.address]));
+		await wait(20);
 		notified.length = 0;
 		await p.send({from: A, to: B, content: 'second'});
+		await wait(20);
 		expect(notified).toEqual([]);
 	});
 });

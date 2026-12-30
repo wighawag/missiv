@@ -30,18 +30,28 @@ async function framesOf(
 	return frames;
 }
 
+/** How long a push waits for that read, before the tries `waitUntil` has room for. */
+const STATUS_READ_TIMEOUT_MS = 2000;
+
 /**
  * Whether the recipient accepted the conversation, as the member the message is
- * for (sending in it accepts it). False when it cannot be read: the push then
- * goes out as a request's, without waking a sleeping phone.
+ * for (sending in it accepts it). False when it cannot be read within
+ * STATUS_READ_TIMEOUT_MS: the push then goes out as a request's, without waking
+ * a sleeping phone.
  */
 async function isAccepted(stores: Stores, key: ConversationKey, recipient: Address, handle: string): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const tooLong = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error('no answer in time')), STATUS_READ_TIMEOUT_MS);
+	});
 	try {
-		const rows = await stores.inbox.getConversations(recipient, key);
+		const rows = await Promise.race([stores.inbox.getConversations(recipient, key), tooLong]);
 		return rows.some((row) => row.handle === handle && row.status === 'accepted');
 	} catch (err) {
 		console.error(`delivery: the status of a conversation could not be read`, err);
 		return false;
+	} finally {
+		clearTimeout(timer);
 	}
 }
 

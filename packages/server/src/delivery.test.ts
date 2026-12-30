@@ -92,6 +92,21 @@ describe('deliverAppended with a routed live inbox', () => {
 		logged.mockRestore();
 	});
 
+	it('pushes all the same when that read does not answer', async () => {
+		vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const never = {then: () => {}} as never;
+		const {run, notified} = routed(false, {}, never);
+		const delivered = run();
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(notified).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		await delivered;
+		expect(notified.map((n) => n.accepted)).toEqual([false]);
+		logged.mockRestore();
+		vi.useRealTimers();
+	});
+
 	it('with PUSH_SKIP_WHEN_ONLINE, asks the router and skips an online recipient', async () => {
 		const online = routed(true, {PUSH_SKIP_WHEN_ONLINE: 'true'}, []);
 		await online.run();
