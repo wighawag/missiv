@@ -1,6 +1,6 @@
 // What follows an append where the live inbox is routed (cf-worker's Inbox
 // objects, `LiveInboxRouter`): the router's objects push their own frames, so
-// the server publishes nothing and reads no inbox row; the push skip still asks
+// the server publishes nothing and reads only a pushed recipient's inbox row; the push skip still asks
 // the router whether the recipient is online.
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import type {Address, Message} from '@missiv/common';
@@ -19,7 +19,7 @@ const message = {
 	seq: 1,
 } as Message;
 
-function routed(online: boolean, env: Record<string, string>) {
+function routed(online: boolean, env: Record<string, string>, rows?: {handle: string; status: string}[]) {
 	const notified: NewMessageNotification[] = [];
 	const asked: Address[] = [];
 	const options = {
@@ -38,8 +38,17 @@ function routed(online: boolean, env: Record<string, string>) {
 			},
 		}),
 	} as unknown as ServerOptions<Record<string, string>>;
-	// any read of the stores would throw: a routed live inbox needs none
-	const stores = new Proxy({}, {get: () => new Proxy({}, {get: () => () => Promise.reject(new Error('read'))})});
+	// the recipient's inbox rows, a read that fails without `rows`; any other read of the stores would throw
+	const reads: unknown[] = [];
+	const stores = {
+		inbox: {
+			async getConversations(user: Address) {
+				reads.push(user);
+				if (!rows) throw new Error('read');
+				return rows;
+			},
+		},
+	} as unknown;
 	const run = () =>
 		deliverAppended(
 			options,
@@ -53,12 +62,12 @@ function routed(online: boolean, env: Record<string, string>) {
 			},
 			{sender: {account: A, handle: 'e1'}, recipient: {account: B, handle: 'e2'}},
 		);
-	return {run, notified, asked};
+	return {run, notified, asked, reads};
 }
 
 describe('deliverAppended with a routed live inbox', () => {
 	it('publishes nothing itself and pushes the recipient', async () => {
-		const {run, notified, asked} = routed(true, {});
+		const {run, notified, asked} = routed(true, {}, []);
 		await run();
 		expect(notified.map((n) => n.recipient)).toEqual([B]);
 		// the handles, for the app to open the right thread (ADR-0008)
@@ -66,12 +75,29 @@ describe('deliverAppended with a routed live inbox', () => {
 		expect(asked).toEqual([]);
 	});
 
+	it('says whether the recipient accepted it, as the handle the message is for; not when that cannot be read', async () => {
+		const accepted = async (rows?: {handle: string; status: string}[]) => {
+			const {run, notified, reads} = routed(false, {}, rows);
+			await run();
+			expect(reads).toEqual([B]);
+			return notified.map((n) => n.accepted);
+		};
+		expect(await accepted([{handle: 'e2', status: 'accepted'}])).toEqual([true]);
+		expect(await accepted([{handle: 'e2', status: 'unaccepted'}])).toEqual([false]);
+		expect(await accepted([{handle: 'other', status: 'accepted'}])).toEqual([false]);
+		expect(await accepted([])).toEqual([false]);
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+		expect(await accepted(undefined)).toEqual([false]);
+		expect(logged).toHaveBeenCalledOnce();
+		logged.mockRestore();
+	});
+
 	it('with PUSH_SKIP_WHEN_ONLINE, asks the router and skips an online recipient', async () => {
-		const online = routed(true, {PUSH_SKIP_WHEN_ONLINE: 'true'});
+		const online = routed(true, {PUSH_SKIP_WHEN_ONLINE: 'true'}, []);
 		await online.run();
 		expect(online.asked).toEqual([B]);
 		expect(online.notified).toEqual([]);
-		const offline = routed(false, {PUSH_SKIP_WHEN_ONLINE: 'true'});
+		const offline = routed(false, {PUSH_SKIP_WHEN_ONLINE: 'true'}, []);
 		await offline.run();
 		expect(offline.notified.map((n) => n.recipient)).toEqual([B]);
 	});
@@ -95,7 +121,7 @@ describe('the push while the push server fails', () => {
 		const delivered = deliverAppended(
 			platform as ServerOptions<Record<string, string>>,
 			{PUSH_SERVER_URL: 'https://push.example', PUSH_TOKENS: 'test.com=secret'},
-			{} as Stores,
+			{inbox: {getConversations: async () => []}} as unknown as Stores,
 			{
 				status: 'appended',
 				message,

@@ -22,6 +22,7 @@ Missiv is a messaging system for Ethereum accounts. It allows Ethereum accounts 
 
 When a direct message arrives, the server asks push-notification-server (`PUSH_SERVER_URL`, with each domain's token in `PUSH_TOKENS`) to notify each recipient, except the sender and anyone who blocked them (and, with `PUSH_SKIP_WHEN_ONLINE=true`, anyone who has the live inbox channel open in the domain: the message reached them on it already). The push is a Declarative Web Push message (`pushMessage` in `packages/server/src/push.ts`). It names the sender, abbreviated, and never anything of the message: its content is end-to-end encrypted, and the push service is not to see even a clear one.
 
+- `urgency`: `high` for a message in a conversation the recipient accepted or wrote in, which wakes a phone in deep sleep; `normal` for a request (a stranger's messages until then), which waits until the phone wakes.
 - `title`: `New message`; `body`: `From 0xaaaa...aaaa`.
 - `tag`: `missiv:<conversationID>`, so a newer message of a conversation replaces the older notification.
 - `data.missiv`: `MissivPushData` from `@missiv/common` (`type: 'message'`, `domain`, `namespace`, `conversationID`, `messageID`, `sender`, `senderHandle`, `recipient`, `recipientHandle`; the handles name which of the two accounts' identities the message is from and for, ADR-0008, '' for none), checked with `readMissivPushData`.

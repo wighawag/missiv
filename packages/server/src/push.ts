@@ -17,6 +17,8 @@ export type NewMessageNotification = {
 	recipientHandle?: string;
 	/** the recipient's app origin, where the notification leads */
 	appOrigin?: string;
+	/** whether the recipient accepted the conversation (or wrote in it): a message, not a request */
+	accepted?: boolean;
 };
 
 export type PushNotifier = {
@@ -151,7 +153,8 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 				address: notification.recipient,
 				domain: notification.domain,
 				message: pushMessage(notification),
-				urgency: 'normal',
+				// 'high' wakes a phone in deep sleep, which a request from a stranger must not
+				urgency: notification.accepted ? 'high' : 'normal',
 			});
 			const until = Date.now() + retryForMs;
 			let waited = 0;

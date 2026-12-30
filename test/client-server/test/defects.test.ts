@@ -1,7 +1,7 @@
 // One test per defect the S3 review reproduced (missiv work/notes/observations/),
 // each written before its fix as an `it.fails` and turned into an `it` by the fix,
 // then the tests of what S3b built around them.
-import {describe, it, expect, beforeEach} from 'vitest';
+import {describe, it, expect, beforeEach, vi} from 'vitest';
 import {signRequest} from 'delegated-identity';
 import {pushKey, pushMessage, type NewMessageNotification} from '@missiv/server';
 import {
@@ -295,11 +295,41 @@ describe('a push on a new message (S3-2)', () => {
 		await p.registerAll([A, B, C]);
 		const {message} = await p.send({from: A, to: B, content: 'secret words'});
 		await p.sendMessage(A, message); // a retry is not pushed again
+		await vi.waitFor(() => expect(notified).not.toHaveLength(0));
 		expect(notified.map((n) => n.recipient)).toEqual([B.address]);
 		expect(notified.every((n) => n.sender === A.address && n.domain === DOMAIN)).toBe(true);
 		expect(notified[0].appOrigin).toBe(APP_ORIGIN);
 		expect(notified.map((n) => pushKey(n))).toEqual([`missiv:${DOMAIN}:${message.messageID}:${B.address}`]);
 		expect(JSON.stringify(notified.map((n) => pushMessage(n)))).not.toContain('secret words');
+	});
+
+	it('says whether it is a request: until the recipient accepts, or answers, and again to one who never did', async () => {
+		const {notified, notifier} = recordingNotifier();
+		const p = createHarness({}, {notifier});
+		await p.registerAll([A, B, C]);
+		/** sends, and what the push said */
+		const accepted = async (from: TestUser, to: TestUser) => {
+			notified.length = 0;
+			await p.send({from, to, content: 'hello'});
+			await vi.waitFor(() => expect(notified).toHaveLength(1));
+			return notified[0].accepted;
+		};
+		expect(await accepted(A, B)).toBe(false);
+		expect(await accepted(A, B)).toBe(false);
+		await p.accept(B, conversationIDOf([A.address, B.address]));
+		expect(await accepted(A, B)).toBe(true);
+		// A wrote first, so B's messages are no request to A
+		expect(await accepted(B, A)).toBe(true);
+
+		expect(await accepted(A, C)).toBe(false);
+		// C answers without a click on accept
+		expect(await accepted(C, A)).toBe(true);
+		expect(await accepted(A, C)).toBe(true);
+
+		// rejected, then unblocked: heard again, still not accepted
+		await p.reject(B, conversationIDOf([A.address, B.address]));
+		await p.unblock(B, A);
+		expect(await accepted(A, B)).toBe(false);
 	});
 
 	it('does not notify a recipient who is not registered', async () => {

@@ -116,6 +116,18 @@ describe('the push of a new message', () => {
 		expect(body.message).toEqual(pushMessage(notification));
 	});
 
+	it('wakes a sleeping phone for a conversation the recipient accepted, not for a request', async () => {
+		for (const [accepted, urgency] of [
+			[true, 'high'],
+			[false, 'normal'],
+			[undefined, 'normal'],
+		] as const) {
+			const {n, calls} = notifier([200]);
+			await n.notify({...notification, accepted});
+			expect(JSON.parse(calls[0].init.body as string).urgency).toBe(urgency);
+		}
+	});
+
 	it('retries a failed send (502) with the same key', async () => {
 		const {n, calls} = notifier([502, 200]);
 		await n.notify(notification);

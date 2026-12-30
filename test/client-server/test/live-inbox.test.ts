@@ -376,6 +376,7 @@ describe('live inbox channel', () => {
 					recipient: B.address,
 					recipientHandle: '',
 					appOrigin: 'https://test.com',
+					accepted: false,
 				},
 			]);
 		});

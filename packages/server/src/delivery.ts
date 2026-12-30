@@ -31,13 +31,28 @@ async function framesOf(
 }
 
 /**
+ * Whether the recipient accepted the conversation, as the member the message is
+ * for (sending in it accepts it). False when it cannot be read: the push then
+ * goes out as a request's, without waking a sleeping phone.
+ */
+async function isAccepted(stores: Stores, key: ConversationKey, recipient: Address, handle: string): Promise<boolean> {
+	try {
+		const rows = await stores.inbox.getConversations(recipient, key);
+		return rows.some((row) => row.handle === handle && row.status === 'accepted');
+	} catch (err) {
+		console.error(`delivery: the status of a conversation could not be read`, err);
+		return false;
+	}
+}
+
+/**
  * After an append: the message and each member's inbox row to the members'
  * sockets (the sender's included, for its other devices; not the account it is
  * hidden from; once to an account that is both members, two of its handles),
  * then the push to each `pushTo` recipient, unless
  * `PUSH_SKIP_WHEN_ONLINE` is `true` and the recipient has a socket open in the
- * domain. An inbox row is read only for a member who is online, so a send to
- * members with no socket costs no read more than before.
+ * domain. An inbox row is read for a member who is online, and for a recipient
+ * who is pushed (whether they accepted the conversation decides the urgency).
  */
 export async function deliverAppended<CustomEnv extends Env>(
 	options: ServerOptions<CustomEnv>,
@@ -87,6 +102,7 @@ export async function deliverAppended<CustomEnv extends Env>(
 						recipient: to.address,
 						recipientHandle: to.handle,
 						appOrigin: to.appOrigin,
+						accepted: await isAccepted(stores, message, to.address, to.handle),
 					});
 				})(),
 			);
