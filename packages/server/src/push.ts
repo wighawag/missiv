@@ -94,7 +94,8 @@ export const PUSH_RETRY_FOR_MS = 50_000;
 
 /**
  * The same where the work runs after the response (`ServerOptions.waitUntil`): Cloudflare lets it
- * run for up to 30 seconds after the response, so the last try has 5 seconds to finish.
+ * run for up to 30 seconds after the response, so the last try has 5 seconds to finish (3 when the
+ * read before the push took its whole 2 seconds, `delivery.ts`).
  * https://developers.cloudflare.com/workers/platform/limits/#duration
  */
 export const PUSH_RETRY_FOR_MS_AFTER_RESPONSE = 25_000;
