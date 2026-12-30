@@ -80,6 +80,25 @@ export function pushMessage(notification: NewMessageNotification) {
 	};
 }
 
+/**
+ * How long a push is tried again, from its first try. The last try starts at the end of it.
+ *
+ * Under a minute on purpose: push-notification-server holds the claim of a push it may have sent
+ * for one minute, and answers 409 under the same key meanwhile. So a push whose answer was lost is
+ * never sent twice by a later try.
+ */
+export const PUSH_RETRY_FOR_MS = 50_000;
+
+/**
+ * The same where the work runs after the response (`ServerOptions.waitUntil`): Cloudflare lets it
+ * run for up to 30 seconds after the response, so the last try has 5 seconds to finish.
+ * https://developers.cloudflare.com/workers/platform/limits/#duration
+ */
+export const PUSH_RETRY_FOR_MS_AFTER_RESPONSE = 25_000;
+
+/** How long one try may take: push-notification-server gives a push service 5 seconds. */
+const TRY_TIMEOUT_MS = 10_000;
+
 export type HTTPPushNotifierOptions = {
 	/** push-notification-server's base URL */
 	url: string;
@@ -87,22 +106,30 @@ export type HTTPPushNotifierOptions = {
 	tokens: Map<string, string>;
 	fetch?: typeof fetch;
 	sleep?: (ms: number) => Promise<void>;
-	/** how many times a push is retried after a failed send (502, a network error) or a busy key (409) */
+	/** how long a push is tried again after a failed send (5xx, no answer) or a busy key (409), PUSH_RETRY_FOR_MS by default */
+	retryForMs?: number;
+	/** at most this many retries in that time, no limit by default */
 	retries?: number;
+	/** the wait before the first retry (1 s by default), doubled for each one after */
 	retryDelayMs?: number;
 	log?: (message: string) => void;
 };
 
 /**
- * POST /api/push for each notification. 200 is done; 502 and a network error are
- * retried with the same key, 409 (the key is being sent) is retried later, each a
- * bounded number of times, then logged; 401 and 403 are a misconfiguration,
- * logged and never retried. A domain without a token sends nothing, logged once.
+ * POST /api/push for each notification. 200 is done; a 5xx (502: a push service
+ * failed), no answer, and 409 (the key is being sent) are tried again with the
+ * same key, for `retryForMs`, then logged. That outlasts a passing failure, such
+ * as the 410 Google's push service can answer for some seconds for a new device.
+ * The wait is the longer of our own (1 s, doubled each time) and the answer's
+ * `Retry-After`; one that goes past the time left becomes a last try at its end.
+ * 401 and 403 are a misconfiguration, logged and never retried. A domain without
+ * a token sends nothing, logged once.
  */
 export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNotifier {
 	const fetchFunction = options.fetch ?? fetch;
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-	const retries = options.retries ?? 3;
+	const retryForMs = options.retryForMs ?? PUSH_RETRY_FOR_MS;
+	const retries = options.retries ?? Infinity;
 	const retryDelayMs = options.retryDelayMs ?? 1000;
 	const log = options.log ?? ((message: string) => console.error(message));
 	const endpoint = `${options.url.replace(/\/$/, '')}/api/push`;
@@ -125,8 +152,10 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 				message: pushMessage(notification),
 				urgency: 'normal',
 			});
+			const until = Date.now() + retryForMs;
 			for (let attempt = 0; ; attempt++) {
 				let status: number;
+				let retryAfterMs = 0;
 				try {
 					const response = await fetchFunction(endpoint, {
 						method: 'POST',
@@ -136,8 +165,10 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 							'idempotency-key': key,
 						},
 						body,
+						signal: AbortSignal.timeout(TRY_TIMEOUT_MS),
 					});
 					status = response.status;
+					retryAfterMs = (Number(response.headers.get('retry-after')) || 0) * 1000;
 				} catch {
 					status = 0; // the server could not be reached: as a failed send
 				}
@@ -148,11 +179,13 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 					log(`push: push-notification-server refused the token for ${notification.domain} (${status})`);
 					return;
 				}
-				if (attempt >= retries || !(status === 0 || status === 409 || status >= 500)) {
+				const left = until - Date.now();
+				const mayPass = status === 0 || status === 409 || status >= 500;
+				if (!mayPass || attempt >= retries || left < retryDelayMs) {
 					log(`push: ${key} not delivered (status ${status}, after ${attempt + 1} attempts)`);
 					return;
 				}
-				await sleep(retryDelayMs * (attempt + 1));
+				await sleep(Math.min(Math.max(retryDelayMs * 2 ** attempt, retryAfterMs), left));
 			}
 		},
 	};
@@ -164,14 +197,18 @@ const notifiers = new Map<string, PushNotifier>();
  * The notifier `PUSH_SERVER_URL` and `PUSH_TOKENS` configure (one per
  * configuration, so "logged once" holds across requests); none when the URL is unset.
  */
-export function pushNotifierFromEnv(env: Env): PushNotifier | undefined {
+export function pushNotifierFromEnv(env: Env, options?: {retryForMs?: number}): PushNotifier | undefined {
 	if (!env.PUSH_SERVER_URL) {
 		return undefined;
 	}
-	const id = `${env.PUSH_SERVER_URL}|${env.PUSH_TOKENS || ''}`;
+	const id = `${env.PUSH_SERVER_URL}|${env.PUSH_TOKENS || ''}|${options?.retryForMs ?? ''}`;
 	let notifier = notifiers.get(id);
 	if (!notifier) {
-		notifier = createHTTPPushNotifier({url: env.PUSH_SERVER_URL, tokens: parsePushTokens(env.PUSH_TOKENS)});
+		notifier = createHTTPPushNotifier({
+			url: env.PUSH_SERVER_URL,
+			tokens: parsePushTokens(env.PUSH_TOKENS),
+			retryForMs: options?.retryForMs,
+		});
 		notifiers.set(id, notifier);
 	}
 	return notifier;

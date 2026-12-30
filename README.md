@@ -53,7 +53,7 @@ The format is generic, so another service pushing to the same app can use it (`w
 - hand-off: `{"missiv":{"type":"message","namespace":"","conversationID":"0xconv","recipient":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`
 - output: `https://app.example/#/conversations?x=1&push-handoff=eyJtaXNzaXYiOnsidHlwZSI6Im1lc3NhZ2UiLCJuYW1lc3BhY2UiOiIiLCJjb252ZXJzYXRpb25JRCI6IjB4Y29udiIsInJlY2lwaWVudCI6IjB4YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiJ9fQ`
 
-With every field at its schema maximum, a push message is about 2.4 KB with ASCII values and 3.1 KB with a JSON-escaped namespace. Web Push carries about 3993 bytes of plaintext.
+With every field at its schema maximum, a push message is about 2.4 KB with ASCII values and 3.1 KB with a JSON-escaped namespace. push-notification-server refuses one over 2,797 bytes (since its 0.6.0), so only a long namespace of escaped characters can lose its push.
 
 
 ## Getting Started

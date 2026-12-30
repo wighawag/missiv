@@ -23,6 +23,8 @@ minimumReleaseAgeExclude:
   - '@etherplay/connect@0.19.0'
   - '@etherplay/connect-core@0.8.0'
   - ldenv@0.10.1
+  - '@push-notification/cli@0.4.6'
+  - '@push-notification/server@0.7.0'
   - '@ldenv/darwin-arm64@0.10.1'
   - '@ldenv/darwin-x64@0.10.1'
   - '@ldenv/linux-arm64@0.10.1'

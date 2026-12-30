@@ -2,7 +2,7 @@
 // objects, `LiveInboxRouter`): the router's objects push their own frames, so
 // the server publishes nothing and reads no inbox row; the push skip still asks
 // the router whether the recipient is online.
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import type {Address, Message} from '@missiv/common';
 import {deliverAppended} from './delivery.js';
 import type {NewMessageNotification} from './push.js';
@@ -74,5 +74,45 @@ describe('deliverAppended with a routed live inbox', () => {
 		const offline = routed(false, {PUSH_SKIP_WHEN_ONLINE: 'true'});
 		await offline.run();
 		expect(offline.notified.map((n) => n.recipient)).toEqual([B]);
+	});
+});
+
+describe('the push while the push server fails', () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	/** When the tries happen, in seconds, with `waitUntil` given or not. */
+	async function tries(platform: Partial<ServerOptions<Record<string, string>>>) {
+		vi.useFakeTimers({toFake: ['Date', 'setTimeout'], now: 0});
+		const at: number[] = [];
+		vi.stubGlobal('fetch', async () => {
+			at.push(Date.now() / 1000);
+			return new Response('{}', {status: 502});
+		});
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		const delivered = deliverAppended(
+			platform as ServerOptions<Record<string, string>>,
+			{PUSH_SERVER_URL: 'https://push.example', PUSH_TOKENS: 'test.com=secret'},
+			{} as Stores,
+			{
+				status: 'appended',
+				message,
+				pushTo: [{address: B, handle: '', appOrigin: 'https://test.com'}],
+				pendingInboxUpdates: [],
+			},
+			{sender: {account: A, handle: ''}, recipient: {account: B, handle: ''}},
+		);
+		await vi.advanceTimersByTimeAsync(120_000);
+		await delivered;
+		vi.mocked(console.error).mockRestore();
+		vi.useRealTimers();
+		return at;
+	}
+
+	it('is tried within what waitUntil allows after the response, longer where nothing ends it', async () => {
+		expect(await tries({waitUntil: () => {}})).toEqual([0, 1, 3, 7, 15, 25]);
+		expect(await tries({})).toEqual([0, 1, 3, 7, 15, 31, 50]);
 	});
 });

@@ -1,5 +1,13 @@
-import {describe, expect, it} from 'vitest';
-import {createHTTPPushNotifier, parsePushTokens, pushKey, pushMessage, type NewMessageNotification} from './push.js';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+	createHTTPPushNotifier,
+	parsePushTokens,
+	pushKey,
+	pushMessage,
+	PUSH_RETRY_FOR_MS,
+	PUSH_RETRY_FOR_MS_AFTER_RESPONSE,
+	type NewMessageNotification,
+} from './push.js';
 
 const notification: NewMessageNotification = {
 	domain: 'test.com',
@@ -70,8 +78,8 @@ describe('the message of a push', () => {
 		expect(pushMessage(withoutOrigin).notification.navigate).toMatch(/^https:\/\/test\.com\/#push-handoff=/);
 	});
 
-	// Web Push carries 4096 bytes of record (RFC 8030/8291), about 3993 of plaintext:
-	// the schema limits in @missiv/common keep the message well under it.
+	// push-notification-server refuses a message over 2,797 bytes (413, since its 0.6.0):
+	// the schema limits in @missiv/common keep one of ASCII values under it.
 	const size = (n: NewMessageNotification) => new TextEncoder().encode(JSON.stringify(pushMessage(n))).length;
 	const longest: NewMessageNotification = {
 		...notification,
@@ -84,8 +92,8 @@ describe('the message of a push', () => {
 		appOrigin: 'o'.repeat(300),
 	};
 
-	it('stays under 3500 bytes with every field at its schema maximum', () => {
-		expect(size(longest)).toBeLessThan(3500);
+	it('stays within 2797 bytes with every field at its schema maximum', () => {
+		expect(size(longest)).toBeLessThanOrEqual(2797);
 	});
 
 	it('stays under 3500 bytes with a namespace JSON escapes as \\uXXXX', () => {
@@ -121,6 +129,98 @@ describe('the push of a new message', () => {
 		await n.notify(notification);
 		expect(calls.length).toBe(3);
 		expect(logs.length).toBe(1);
+	});
+
+	describe('how long it is tried again', () => {
+		// the clock moves only by the waits, and by what each answer takes
+		beforeEach(() => {
+			vi.useFakeTimers({toFake: ['Date']});
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		type Answer = {status: number; retryAfter?: number; takesMs?: number};
+		async function tries(answer: (atMs: number) => Answer, options: {retryForMs?: number} = {}) {
+			vi.setSystemTime(0);
+			const at: number[] = [];
+			const logs: string[] = [];
+			const n = createHTTPPushNotifier({
+				url: 'https://push.example',
+				tokens: parsePushTokens('test.com=secret'),
+				fetch: (async () => {
+					at.push(Date.now() / 1000);
+					const {status, retryAfter, takesMs} = answer(Date.now());
+					vi.setSystemTime(Date.now() + (takesMs ?? 0));
+					if (status === 0) {
+						throw new TypeError('no answer');
+					}
+					return new Response('{}', {status, headers: retryAfter ? {'retry-after': String(retryAfter)} : {}});
+				}) as typeof fetch,
+				sleep: async (ms) => {
+					vi.setSystemTime(Date.now() + ms);
+				},
+				log: (m) => logs.push(m),
+				...options,
+			});
+			await n.notify(notification);
+			return {at, logs};
+		}
+		const failingFor = (seconds: number) => (atMs: number) => ({status: atMs < seconds * 1000 ? 502 : 200});
+
+		it('outlasts 20 seconds of failures, on Cloudflare too', async () => {
+			expect(await tries(failingFor(20))).toEqual({at: [0, 1, 3, 7, 15, 31], logs: []});
+			expect(await tries(failingFor(20), {retryForMs: PUSH_RETRY_FOR_MS_AFTER_RESPONSE})).toEqual({
+				at: [0, 1, 3, 7, 15, 25],
+				logs: [],
+			});
+		});
+
+		it('ends with a last try at the end of its time, then logs', async () => {
+			for (const status of [502, 409, 0]) {
+				const {at, logs} = await tries(() => ({status}));
+				expect(at).toEqual([0, 1, 3, 7, 15, 31, 50]);
+				expect(logs).toHaveLength(1);
+				expect(logs[0]).toMatch(new RegExp(`not delivered \\(status ${status}, after 7 attempts\\)`));
+			}
+		});
+
+		it('counts what the answers take: the last try starts within the time', async () => {
+			const {at} = await tries(() => ({status: 502, takesMs: 5000}), {retryForMs: PUSH_RETRY_FOR_MS_AFTER_RESPONSE});
+			expect(at).toEqual([0, 6, 13, 22]);
+		});
+
+		it('waits the longer of Retry-After and its own wait, and tries once more at the end when that goes past it', async () => {
+			const asking = (retryAfter: number) => () => ({status: 502, retryAfter});
+			expect((await tries(asking(30))).at).toEqual([0, 30, 50]);
+			expect((await tries(asking(2))).at).toEqual([0, 2, 4, 8, 16, 32, 50]);
+			expect((await tries(asking(3600))).at).toEqual([0, 50]);
+			expect((await tries(asking(30), {retryForMs: PUSH_RETRY_FOR_MS_AFTER_RESPONSE})).at).toEqual([0, 25]);
+		});
+
+		it('stays under the minute push-notification-server holds a claim, a try of 10 s included, and under the 30 s of waitUntil', () => {
+			expect(PUSH_RETRY_FOR_MS + 10_000).toBeLessThanOrEqual(60_000);
+			expect(PUSH_RETRY_FOR_MS_AFTER_RESPONSE).toBeLessThanOrEqual(25_000);
+		});
+	});
+
+	it('ends a try that gets no answer after 10 seconds, and tries again', async () => {
+		const timeouts: number[] = [];
+		const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+			timeouts.push(ms);
+			return timeouts.length === 1 ? AbortSignal.abort(new Error('timed out')) : new AbortController().signal;
+		});
+		const n = createHTTPPushNotifier({
+			url: 'https://push.example',
+			tokens: parsePushTokens('test.com=secret'),
+			// a server that never answers the first try
+			fetch: ((_url: string, {signal}: RequestInit) =>
+				signal!.aborted ? Promise.reject(signal!.reason) : Promise.resolve(new Response('{}'))) as typeof fetch,
+			sleep: async () => {},
+		});
+		await n.notify(notification);
+		timeout.mockRestore();
+		expect(timeouts).toEqual([10_000, 10_000]);
 	});
 
 	it('never retries a refused token', async () => {

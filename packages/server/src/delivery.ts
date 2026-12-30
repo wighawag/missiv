@@ -4,7 +4,7 @@
 // one); a failure is logged, never the send's.
 import type {Address, InboxServerFrame, Member, Message} from '@missiv/common';
 import type {Env} from './env.js';
-import {pushNotifierFromEnv} from './push.js';
+import {pushNotifierFromEnv, PUSH_RETRY_FOR_MS_AFTER_RESPONSE} from './push.js';
 import type {AppendResult, ConversationKey, LiveInbox, Stores} from './stores/ports.js';
 import type {ServerOptions} from './types.js';
 
@@ -66,7 +66,9 @@ export async function deliverAppended<CustomEnv extends Env>(
 		}
 	}
 
-	const notifier = options.getPushNotifier ? options.getPushNotifier(env) : pushNotifierFromEnv(env);
+	const notifier = options.getPushNotifier
+		? options.getPushNotifier(env)
+		: pushNotifierFromEnv(env, options.waitUntil && {retryForMs: PUSH_RETRY_FOR_MS_AFTER_RESPONSE});
 	if (notifier) {
 		const skipOnline = env.PUSH_SKIP_WHEN_ONLINE === 'true' && !!online;
 		for (const to of result.pushTo) {

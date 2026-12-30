@@ -81,6 +81,8 @@ export {
 	pushKey,
 	pushMessage,
 	pushNotifierFromEnv,
+	PUSH_RETRY_FOR_MS,
+	PUSH_RETRY_FOR_MS_AFTER_RESPONSE,
 	type NewMessageNotification,
 	type PushNotifier,
 } from './push.js';
