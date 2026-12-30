@@ -51,4 +51,4 @@ The order is always: the policy decides, then the player's choice and the sender
 
 ## Outside missiv
 
-"It is your turn" and other game events come from the trigger service or the game's own server, which already say their `urgency` on each push. This note is about messages between players only.
+"It is your turn" and other game events come from the trigger service or the game's own server, which can already give an `urgency` with each push (`normal` when they give none). This note is about messages between players only.
