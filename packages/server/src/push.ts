@@ -84,8 +84,9 @@ export function pushMessage(notification: NewMessageNotification) {
  * How long a push is tried again, from its first try. The last try starts at the end of it.
  *
  * Under a minute on purpose: push-notification-server holds the claim of a push it may have sent
- * for one minute, and answers 409 under the same key meanwhile. So a push whose answer was lost is
- * never sent twice by a later try.
+ * for one minute, and answers 409 under the same key meanwhile. So a push whose answer to us was
+ * lost is not sent again by a later try. One a push service took without answering that server in 5
+ * seconds can be: the notification's `tag` makes the second replace the first.
  */
 export const PUSH_RETRY_FOR_MS = 50_000;
 
@@ -106,11 +107,11 @@ export type HTTPPushNotifierOptions = {
 	tokens: Map<string, string>;
 	fetch?: typeof fetch;
 	sleep?: (ms: number) => Promise<void>;
-	/** how long a push is tried again after a failed send (5xx, no answer) or a busy key (409), PUSH_RETRY_FOR_MS by default */
+	/** how long a push is tried again after a failed send (5xx, no answer) or a busy key (409), PUSH_RETRY_FOR_MS by default; with `ServerOptions.waitUntil`, give PUSH_RETRY_FOR_MS_AFTER_RESPONSE */
 	retryForMs?: number;
 	/** at most this many retries in that time, no limit by default */
 	retries?: number;
-	/** the wait before the first retry (1 s by default), doubled for each one after */
+	/** the wait before the first retry (1 s by default, at least 0.1 s), doubled for each one after */
 	retryDelayMs?: number;
 	log?: (message: string) => void;
 };
@@ -130,7 +131,7 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 	const retryForMs = options.retryForMs ?? PUSH_RETRY_FOR_MS;
 	const retries = options.retries ?? Infinity;
-	const retryDelayMs = options.retryDelayMs ?? 1000;
+	const retryDelayMs = Math.max(options.retryDelayMs ?? 1000, 100);
 	const log = options.log ?? ((message: string) => console.error(message));
 	const endpoint = `${options.url.replace(/\/$/, '')}/api/push`;
 	const domainsWithoutToken = new Set<string>();
@@ -153,6 +154,7 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 				urgency: 'normal',
 			});
 			const until = Date.now() + retryForMs;
+			let waited = 0;
 			for (let attempt = 0; ; attempt++) {
 				let status: number;
 				let retryAfterMs = 0;
@@ -179,13 +181,16 @@ export function createHTTPPushNotifier(options: HTTPPushNotifierOptions): PushNo
 					log(`push: push-notification-server refused the token for ${notification.domain} (${status})`);
 					return;
 				}
-				const left = until - Date.now();
+				// the waits count by themselves too, so a `sleep` that does not wait cannot loop
+				const left = Math.min(until - Date.now(), retryForMs - waited);
 				const mayPass = status === 0 || status === 409 || status >= 500;
 				if (!mayPass || attempt >= retries || left < retryDelayMs) {
 					log(`push: ${key} not delivered (status ${status}, after ${attempt + 1} attempts)`);
 					return;
 				}
-				await sleep(Math.min(Math.max(retryDelayMs * 2 ** attempt, retryAfterMs), left));
+				const wait = Math.min(Math.max(retryDelayMs * 2 ** attempt, retryAfterMs), left);
+				waited += wait;
+				await sleep(wait);
 			}
 		},
 	};

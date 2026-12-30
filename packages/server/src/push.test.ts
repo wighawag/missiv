@@ -223,6 +223,20 @@ describe('the push of a new message', () => {
 		expect(timeouts).toEqual([10_000, 10_000]);
 	});
 
+	it('stops even when its waits do not wait', async () => {
+		const {calls, fetch} = recordingFetch([502]);
+		await createHTTPPushNotifier({
+			url: 'https://push.example',
+			tokens: parsePushTokens('test.com=secret'),
+			fetch,
+			sleep: async () => {},
+			retryDelayMs: 0,
+			log: () => {},
+		}).notify(notification);
+		// 0.1 s doubled: nine waits are 51 s
+		expect(calls).toHaveLength(10);
+	});
+
 	it('never retries a refused token', async () => {
 		const {n, calls, logs} = notifier([403]);
 		await n.notify(notification);

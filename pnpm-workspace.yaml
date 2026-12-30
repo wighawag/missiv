@@ -16,7 +16,7 @@ allowBuilds:
   '@parcel/watcher': false
   sharp: false
 # pnpm 11 refuses a release younger than its minimum age; delegated-identity,
-# @etherplay/connect and ldenv 0.10.1 (with its platform packages) were published
+# @etherplay/connect, @push-notification and ldenv 0.10.1 (with its platform packages) were published
 # the day this depended on them. Drop an entry once its release is older.
 minimumReleaseAgeExclude:
   - delegated-identity@0.1.0 || 0.1.1 || 0.2.0 || 0.3.0 || 0.3.1 || 0.3.2 || 0.3.3

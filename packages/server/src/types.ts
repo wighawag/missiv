@@ -107,7 +107,8 @@ export type ServerOptions<Env extends Bindings = Bindings> = {
 	getEnv: (c: Context<{Bindings: Env}>) => Env;
 	/**
 	 * The notifier of new direct messages; by default the one PUSH_SERVER_URL and
-	 * PUSH_TOKENS configure, none when they are unset.
+	 * PUSH_TOKENS configure, none when they are unset. With `waitUntil`, give yours
+	 * `retryForMs: PUSH_RETRY_FOR_MS_AFTER_RESPONSE`, which the default one has.
 	 */
 	getPushNotifier?: (env: Env) => PushNotifier | undefined;
 	/** keep the request's runtime alive for work after the response (cf-worker: `executionCtx.waitUntil`) */
