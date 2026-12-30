@@ -1,5 +1,12 @@
 # missiv
 
+## 0.8.2
+
+### Patch Changes
+
+- Updated dependencies [f1f2967]
+  - @missiv/server@0.11.2
+
 ## 0.8.1
 
 ### Patch Changes
