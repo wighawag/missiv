@@ -30,7 +30,7 @@ async function framesOf(
 	return frames;
 }
 
-/** How long a push waits for that read, before the tries `waitUntil` has room for. */
+/** How long a push waits for the read of its recipient's inbox row: `waitUntil` leaves little room beside the tries. */
 const STATUS_READ_TIMEOUT_MS = 2000;
 
 /**
